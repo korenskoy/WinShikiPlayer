@@ -14,6 +14,21 @@ public sealed partial class MainWindow
     }
     private async void Settings_Click(object sender, RoutedEventArgs e) { if (_ready) await RunAsync(ShowSettingsAsync); }
 
+    private static StackPanel VideoHostEditor(TextBox field)
+    {
+        var editor = new StackPanel { Spacing = 6 };
+        editor.Children.Add(field);
+        var presets = new Controls.FlowPanel { Spacing = 6 };
+        foreach (var domain in AppSettings.KodikHostPresets)
+        {
+            var button = new Button { Content = domain, Style = Resource<Style>("ChipButton") };
+            button.Click += (_, _) => field.Text = AppSettings.ValidateHost(domain);
+            presets.Children.Add(button);
+        }
+        editor.Children.Add(presets);
+        return editor;
+    }
+
     private async Task ShowSettingsAsync()
     {
         if (_dialogOpen) return;
@@ -75,7 +90,7 @@ public sealed partial class MainWindow
             panel.Children.Add(SidebarSection("Субтитры", subtitleOptions, false));
             var connection = new StackPanel { Spacing = 14 };
             connection.Children.Add(new TextBlock { Text = "Параметры Shikimori и Kodik. Секреты сохраняются в диспетчере учётных данных Windows.", FontSize = 12, TextWrapping = TextWrapping.Wrap, Foreground = Resource<Microsoft.UI.Xaml.Media.Brush>("MutedBrush") });
-            foreach (var control in new UIElement[] { host, kodik, token, clientId, secret, redirect, agent }) connection.Children.Add(control);
+            foreach (var control in new UIElement[] { host, VideoHostEditor(kodik), token, clientId, secret, redirect, agent }) connection.Children.Add(control);
             var defaultApps = new Button { Content = "Настроить открытие OAuth-ссылок" };
             defaultApps.Click += (_, _) => { Services.ProtocolActivation.Register(); Services.ProtocolActivation.OpenDefaultApps(); }; connection.Children.Add(defaultApps);
             connection.Children.Add(new HyperlinkButton { Content = "Приложение OAuth Shikimori ↗", NavigateUri = new("https://shikimori.io/oauth/applications") });

@@ -13,7 +13,8 @@ public sealed class RepositoryCache(LocalStore store)
         try { Interlocked.Increment(ref _generation); await store.RemoveCacheAsync(); }
         finally { _writes.Release(); }
     }
-    public async Task<T> GetAsync<T>(string key, Func<Task<T>> load, TimeSpan ttl, bool refresh = false)
+    public async Task<T> GetAsync<T>(string key, Func<Task<T>> load, TimeSpan ttl, bool refresh = false,
+        Func<T, bool>? cacheable = null)
     {
         var gate = _gates.GetOrAdd(key, _ => new(1, 1));
         await gate.WaitAsync();
@@ -21,6 +22,7 @@ public sealed class RepositoryCache(LocalStore store)
         {
             var generation = Volatile.Read(ref _generation);
             var entry = await store.ReadAsync<Entry<T>>("cache-" + key);
+            if (entry is not null && cacheable?.Invoke(entry.Value) == false) entry = null;
             if (!refresh && entry is not null && entry.CreatedAt + ttl > DateTimeOffset.UtcNow) return entry.Value;
             try
             {
@@ -29,7 +31,10 @@ public sealed class RepositoryCache(LocalStore store)
                 try
                 {
                     if (generation == Volatile.Read(ref _generation))
-                        await store.WriteAsync("cache-" + key, new Entry<T>(DateTimeOffset.UtcNow, value));
+                    {
+                        if (cacheable?.Invoke(value) == false) await store.RemoveAsync("cache-" + key);
+                        else await store.WriteAsync("cache-" + key, new Entry<T>(DateTimeOffset.UtcNow, value));
+                    }
                 }
                 finally { _writes.Release(); }
                 return value;

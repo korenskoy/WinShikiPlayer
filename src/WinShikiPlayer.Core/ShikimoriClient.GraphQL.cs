@@ -30,7 +30,7 @@ public sealed partial class ShikimoriClient
         }
         catch (Exception ex) when (ex is System.Net.Http.HttpRequestException or ApiException or InvalidOperationException) { return animes; }
     }
-    public async Task<List<LibraryEntry>> CompleteLibraryAsync(int userId, CancellationToken ct = default)
+    public async Task<List<UserRateV2>> AnimeRatesAsync(int userId, CancellationToken ct = default)
     {
         List<UserRateV2> rates = []; HashSet<int> seen = [];
         for (var page = 1; page <= 300; page++)
@@ -39,6 +39,11 @@ public sealed partial class ShikimoriClient
             var fresh = chunk.Where(x => seen.Add(x.Id)).ToList(); rates.AddRange(fresh);
             if (chunk.Count != 100 || fresh.Count == 0) break;
         }
+        return rates;
+    }
+    public async Task<List<LibraryEntry>> CompleteLibraryAsync(int userId, CancellationToken ct = default)
+    {
+        var rates = await AnimeRatesAsync(userId, ct);
         if (rates.Count == 0) return [];
         var animes = (await HydrateAsync(rates.Select(x => x.TargetId), ct)).ToDictionary(x => x.Id);
         return rates.Select(x => new LibraryEntry(x.Id, x.Score, x.Status, x.Episodes,

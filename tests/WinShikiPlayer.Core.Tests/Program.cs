@@ -10,13 +10,16 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Original anime and whoami fixtures", Fixtures),
     ("Catalog query escaping, anonymous request", Catalog),
     ("Rate creation and update payloads", Rates),
+    ("Episode progress preserves status and score and only completes a known finale", EpisodeRates),
     ("GET retries transient errors", Retry),
+    ("Concurrent REST and GraphQL requests share a rolling minute and respect cancellation", RequestPacing),
     ("Mutations never retry server errors", NoMutationRetry),
     ("OAuth state, PKCE, redirect and callback", OAuthCallback),
     ("Expired token refresh is serialized", Refresh),
     ("Failed refresh preserves stored session", RefreshFailure),
     ("Session never crosses configured host", HostIsolation),
     ("Host validation rejects insecure inputs", HostValidation),
+    ("Video host presets and manual entry survive restart and route requests", VideoHosts),
     ("Kodik studios, seasons and blocked episodes", Kodik),
     ("Kodik direct, base64, ROT18 and URL-safe sources", SourceDecoding),
     ("Opening and ending ranges", SkipRanges),
@@ -24,14 +27,21 @@ var tests = new (string Name, Func<Task> Run)[]
     ("VTT timing, multiline text and custom ASS output", Subtitles),
     ("Merged history orders and deduplicates local and remote entries", MergedHistory),
     ("Repository cache deduplicates concurrent loads", Cache),
+    ("Empty translation catalogs never prevent a retry after restart", EmptyCatalog),
     ("Anime365 wrapped camelCase responses and language filtering", Anime365),
     ("Shikimori mixed numeric and string score names", NumericScoreNames),
     ("Navigation history branches after going back", Navigation),
     ("Complete library paginates and hydrates every title", CompleteLibrary),
     ("Catalog and library multi-filters", Filters),
+    ("Search and ongoing releases build independent REST queries", DiscoveryQueries),
+    ("Search suggestions survive restart, deduplicate and clear", RecentQueries),
+    ("Editing a query replaces a single navigation entry", SearchNavigation),
+    ("Poster counters distinguish available, watched and expected episodes", PosterCounters),
     ("Playback uses Shikimori progress instead of a stale local replay", PlaybackSelection),
+    ("Playback skips gaps only inside the chosen translation", PlaybackGaps),
     ("Trailer catalog excludes previews and upgrades thumbnail URLs", Trailers),
     ("Player chapters, skip boundaries and next-episode countdown", PlayerChapters),
+    ("Automatic skips fire once per chapter and never seek backwards", AutoSkip),
     ("Next-episode prefetch deduplicates, isolates studios and cancels", PlayerPrefetch),
     ("Stream recovery retries twice then exhausts qualities without loops", PlayerRecovery),
     ("Episode positions survive round trips, seasons, completion and restart", EpisodePositions),
@@ -48,6 +58,65 @@ Console.WriteLine($"{tests.Length - failures}/{tests.Length} passed");
 return failures == 0 ? 0 : 1;
 
 static void Assert(bool condition, string message) { if (!condition) throw new Exception(message); }
+static Task DiscoveryQueries()
+{
+    var filters = new CatalogFilters { Genres = [12, 4], Studios = [3], Statuses = ["released"], MyList = ["watching"], Order = "ranked" };
+    Assert(!new CatalogFilters { Search = " " }.HasSearchCriteria && filters.HasSearchCriteria, "Empty vs filter-only search");
+    var lookup = filters.BrowseQuery("search", 2);
+    Assert(lookup["genre"] == "12,4" && !lookup.ContainsKey("genre_v2") && lookup["studio"] == "3", "Incorrect REST ids");
+    Assert(!lookup.ContainsKey("mylist") && !lookup.ContainsKey("order") && lookup["page"] == "2" && lookup["limit"] == "50", "Search must preserve server ordering and page size");
+    var releases = filters.BrowseQuery("releases", 1);
+    Assert(releases["status"] == "ongoing" && releases["order"] == "ranked" && releases["mylist"] == "watching", "Releases lost pinned filters");
+    Assert(new CatalogFilters().BrowseQuery("releases", 1)["status"] == "ongoing" && lookup["status"] == "released", "Reset or shared state broke status");
+    return Task.CompletedTask;
+}
+static async Task RecentQueries()
+{
+    var store = new LocalStore(Path.Combine(AppContext.BaseDirectory, "test-data", Guid.NewGuid().ToString()));
+    var history = new SearchHistory(store);
+    for (var i = 0; i < 10; i++) await history.RecordAsync($"Аниме {i}");
+    await history.RecordAsync("  аниме 3  ");
+    await history.RecordAsync("   ");
+    history = new(store);
+    await history.LoadAsync();
+    Assert(history.Matches("АНИ").Count == 6 && history.Matches("")[0] == "аниме 3", "Suggestion limit or order");
+    Assert(history.Matches(" 3").Count == 1 && history.Matches("Аниме 3").Count == 0, "Duplicate or exact match");
+    Assert(history.Matches("1").Count == 0 && history.Matches("2").Count == 1, "History must keep exactly eight entries");
+    await history.RemoveAsync("АНИМЕ 3");
+    await history.LoadAsync();
+    Assert(history.Matches("3").Count == 0, "Delete failed");
+    await history.RemoveAsync(null);
+    await history.LoadAsync();
+    Assert(history.Matches("").Count == 0, "Clear failed");
+}
+static Task SearchNavigation()
+{
+    var nav = new NavigationHistory();
+    nav.Push(new("home"));
+    nav.Push(new("search"));
+    nav.Push(new("search", Search: "a"));
+    nav.Push(new("search", Search: "abc"));
+    nav.Push(new("detail", AnimeId: 7));
+    Assert(nav.Back()?.Search == "abc" && nav.Back()?.Section == "home", "Back stepped through typed characters");
+    nav.Forward();
+    nav.Push(new("search", Search: "def"));
+    Assert(!nav.CanGoForward && nav.Snapshot().Entries.Count == 2, "Edited query retained a stale forward branch");
+    return Task.CompletedTask;
+}
+static Task PosterCounters()
+{
+    var show = new Anime { Id = 1, Name = "Show", Status = "ongoing", Episodes = 24, EpisodesAired = 6 };
+    var watching = new LibraryEntry(1, 0, "watching", 5, show);
+    Assert(PosterEpisodes.Release(show) == "6 / 24" && PosterEpisodes.Release(show with { Episodes = 0 }) == "6", "Release totals");
+    Assert(PosterEpisodes.Progress(watching) == ("5 / 6", true), "Unwatched episode");
+    Assert(PosterEpisodes.Progress(watching with { Status = "rewatching" }).HasNew, "Rewatch missing highlight");
+    Assert(!PosterEpisodes.Progress(watching with { Status = "planned" }).HasNew, "Plans highlighted");
+    Assert(PosterEpisodes.Progress(watching with { Episodes = 7 }) == ("7 / 7", false), "Server lag");
+    var unknown = show with { EpisodesAired = 0 };
+    Assert(PosterEpisodes.Release(unknown) is null && PosterEpisodes.Progress(watching with { Anime = unknown }).Text is null, "Unknown count");
+    Assert(PosterEpisodes.Progress(watching with { Anime = unknown with { Status = "released" } }) == ("5 / 24", true), "Finished series");
+    return Task.CompletedTask;
+}
 static async Task ResolverCache()
 {
     var calls = 0; var first = true;
@@ -98,6 +167,20 @@ static Task PlayerRecovery()
     recovery.Next(low, streams); recovery.Next(low, streams);
     Assert(recovery.Next(low, streams) is null, "Exhausted qualities retry forever");
     recovery.Reset(); Assert(recovery.Next(high, streams) is { Fallback: false }, "Manual retry does not reset recovery");
+    return Task.CompletedTask;
+}
+static Task AutoSkip()
+{
+    var skip = new EpisodeAutoSkip();
+    var opening = new SkipRange(0, 90);
+    var ending = new SkipRange(1300, 1440);
+    Assert(skip.TakeTarget(20, 0, opening, ending) is null && skip.TakeTarget(double.NaN, 1440, opening, ending) is null, "Unknown time");
+    Assert(skip.TakeTarget(89.8, 1440, opening, ending) is null, "Seek jitter at the boundary");
+    Assert(skip.TakeTarget(3, 1440, opening, ending) == 90 && skip.TakeTarget(2, 1440, opening, ending) is null, "Opening repeated after rewind");
+    Assert(skip.TakeTarget(1439.2, 1440, opening, ending) is null, "Skip rewound the final second");
+    Assert(skip.TakeTarget(1320, 1440, opening, ending) == 1439 && skip.TakeTarget(1320, 1440, opening, ending) is null, "Ending repeated");
+    var next = new EpisodeAutoSkip();
+    Assert(next.TakeTarget(0, 1440, null, ending) is null && next.TakeTarget(1320, 1440, null, ending) == 1439, "Next episode inherited skip state");
     return Task.CompletedTask;
 }
 static Task PlayerChapters()
@@ -193,6 +276,39 @@ static async Task Rates()
     await client.SaveRateAsync(1, anime with { UserRate = rate }, "watching", 8, 3);
     Assert(calls == 2, "Two mutations expected");
 }
+static async Task EpisodeRates()
+{
+    var requests = new List<(HttpMethod Method, string Path, JsonElement Body)>();
+    using var http = new HttpClient(new MockHandler(async request =>
+    {
+        using var json = JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
+        var body = json.RootElement.GetProperty("user_rate").Clone();
+        requests.Add((request.Method, request.RequestUri!.AbsolutePath, body));
+        var status = body.TryGetProperty("status", out var value) ? value.GetString() : "rewatching";
+        return Ok(JsonSerializer.Serialize(new { id = 77, score = 8, status, episodes = body.GetProperty("episodes").GetString() }));
+    }));
+    var settings = new AppSettings();
+    var client = new ShikimoriClient(http, settings, new(http, settings, new Secrets()));
+    var anime = new Anime { Id = 50, Status = "ongoing", EpisodesAired = 5, UserRate = new(77, 8, "rewatching", 4) };
+    var current = await client.MarkEpisodeWatchedAsync(1, anime, 5);
+    Assert(current == new UserRate(77, 8, "rewatching", 5), "Rewatching or score changed at aired count");
+    var patch = requests.Single();
+    Assert(patch.Method == HttpMethod.Patch && patch.Path == "/api/v2/user_rates/77" &&
+        patch.Body.EnumerateObject().Single().Name == "episodes", "Non-final progress must patch only episodes");
+    anime = anime with { UserRate = current, Episodes = 6 };
+    await client.MarkEpisodeWatchedAsync(1, anime, 5);
+    await client.MarkEpisodeWatchedAsync(1, anime, 2);
+    Assert(requests.Count == 1, "Replay updated remote progress");
+    var last = await client.MarkEpisodeWatchedAsync(1, anime, 6);
+    Assert(last.Status == "completed" && !requests.Last().Body.TryGetProperty("score", out _), "Known finale did not complete");
+    await client.MarkEpisodeWatchedAsync(1, anime with { Status = "released" }, 7);
+    Assert(!requests.Last().Body.TryGetProperty("status", out _), "Out-of-range episode completed the title");
+    var created = await client.MarkEpisodeWatchedAsync(1, anime with { UserRate = null }, 1);
+    Assert(requests.Last().Method == HttpMethod.Post && created.Status == "watching", "Missing rate not created");
+    var movie = await client.MarkEpisodeWatchedAsync(1, anime with { UserRate = null, Episodes = 1 }, 1);
+    Assert(movie.Status == "completed", "Single episode did not complete");
+}
+
 static async Task Retry()
 {
     var calls = 0;
@@ -259,6 +375,63 @@ static async Task HostIsolation()
     Assert(auth.IsSignedIn, "Fixture session missing");
     settings.ShikimoriHost = "https://other.example";
     Assert(!auth.IsSignedIn && await auth.AccessTokenAsync(default) is null, "Credentials crossed host boundary");
+}
+static async Task RequestPacing()
+{
+    var clock = new TestRequestClock();
+    var starts = new List<TimeSpan>();
+    var settings = new AppSettings();
+    using var http = new HttpClient(new MockHandler(request =>
+    {
+        starts.Add(clock.GetElapsedTime(0));
+        return Task.FromResult(Ok(request.Method == HttpMethod.Post ? """{"data":{"animes":[]}}""" : "[]"));
+    }));
+    var client = new ShikimoriClient(http, settings, new(http, settings, new Secrets()), clock);
+    async Task Send(int i)
+    {
+        if (i % 2 == 0) await client.CatalogAsync([]);
+        else await client.HydrateAsync([i]);
+    }
+    await Task.WhenAll(Enumerable.Range(0, 90).Select(Send));
+    Assert(starts.Count == 90 && starts[^1] == TimeSpan.FromMilliseconds(89 * 350), "Burst spacing");
+    using var cancel = new CancellationTokenSource();
+    clock.Pause = true;
+    var pending = client.CatalogAsync([], cancel.Token);
+    Assert(!pending.IsCompleted && starts.Count == 90, "91st request sent inside window");
+    cancel.Cancel();
+    try { await pending; throw new Exception("Request was not cancelled"); }
+    catch (OperationCanceledException) { }
+    clock.Pause = false;
+    await Task.WhenAll(Enumerable.Range(90, 93).Select(Send));
+    Assert(starts.Count == 183 && starts[90].TotalSeconds == 60 && starts[180].TotalSeconds == 120, "Window boundary or cancelled slot");
+    for (var i = 1; i < starts.Count; i++)
+    {
+        Assert((starts[i] - starts[i - 1]).TotalMilliseconds >= 350, "Simultaneous starts");
+        if (i >= 90) Assert(starts[i] - starts[i - 90] >= TimeSpan.FromMinutes(1), "Rolling window overflow");
+    }
+}
+static async Task VideoHosts()
+{
+    var path = Path.Combine(AppContext.BaseDirectory, "test-data", Guid.NewGuid().ToString());
+    var secrets = new Secrets();
+    secrets.Write("kodik-token", "fixture");
+    Assert(AppSettings.KodikHostPresets.SequenceEqual(new[]
+    {
+        "kodik-api.com",
+        "v1.kod-api.com"
+    }), "Unexpected presets");
+    foreach (var domain in AppSettings.KodikHostPresets.Reverse().Append("video.example"))
+    {
+        await new LocalStore(path).WriteAsync("settings", new AppSettings { KodikHost = AppSettings.ValidateHost(domain) });
+        var saved = await new LocalStore(path).ReadAsync<AppSettings>("settings");
+        Assert(saved?.KodikHost == "https://" + domain, "Host was lost on restart");
+        using var http = new HttpClient(new MockHandler(request =>
+        {
+            Assert(request.RequestUri!.AbsoluteUri == $"https://{domain}/search", "Wrong destination");
+            return Task.FromResult(Ok("""{"results":[]}"""));
+        }));
+        await new KodikClient(http, saved!, secrets).SearchAsync(1);
+    }
 }
 static Task HostValidation()
 {
@@ -433,6 +606,20 @@ static async Task Cache()
     Assert(calls == 1 && results.All(x => x.SequenceEqual(new[] { 1, 2, 3 })), "Concurrent loads were duplicated");
     await cache.GetAsync("test", Load, TimeSpan.FromMinutes(10), true); Assert(calls == 2, "Forced refresh did not reload");
 }
+static async Task EmptyCatalog()
+{
+    var store = new LocalStore(Path.Combine(AppContext.BaseDirectory, "test-data", Guid.NewGuid().ToString()));
+    var ttl = TimeSpan.FromMinutes(10);
+    var cache = new RepositoryCache(store);
+    await cache.GetAsync("translations", () => Task.FromResult(Array.Empty<int>()), ttl);
+    Task<int[]> Read(int[] data, bool refresh = false) => new RepositoryCache(store).GetAsync("translations",
+        () => Task.FromResult(data), ttl, refresh, result => result.Length > 0);
+    Assert((await Read([7])).Single() == 7, "Old empty catalog blocked playback");
+    Assert((await Read([8])).Single() == 7, "Valid catalog not reused");
+    Assert((await Read([], true)).Length == 0, "Empty refresh returned stale translations");
+    Assert((await Read([9])).Single() == 9, "Empty or stale catalog survived restart");
+}
+
 static async Task Anime365()
 {
     var store = new LocalStore(Path.Combine(AppContext.BaseDirectory, "test-data", Guid.NewGuid().ToString()));
@@ -485,6 +672,28 @@ static Task PlaybackSelection()
     Assert(explicitReplay.Episode == 1 && explicitReplay.PositionSeconds == 0, "Explicitly selected replay was prevented");
     return Task.CompletedTask;
 }
+static Task PlaybackGaps()
+{
+    var anime = new Anime { Id = 1, Episodes = 24, UserRate = new(7, 9, "watching", 15) };
+    var history = new WatchEntry(anime, 16, 120, 1400, DateTimeOffset.UtcNow, 3);
+    var start = PlaybackStart.Select(anime, history);
+    static KodikEpisode Ep(int number, int season = 1) => new(season, number, new Uri($"https://example.com/{season}/{number}"));
+    var chosen = new KodikTranslation(3, "A", [Ep(1), Ep(15), Ep(19), Ep(17)]);
+    var other = new KodikTranslation(4, "B", [Ep(16)]);
+    Assert(start.PreferredTranslation([other, chosen]) == chosen, "Saved studio changed");
+    var next = start.ForTranslation(chosen)?.ToWatchEntry(anime, chosen);
+    Assert(next is { Episode: 17, TranslationId: 3, PositionSeconds: 0 }, "Gap inherited an unrelated position");
+    Assert(start.ForTranslation(other) is { Episode: 16, PositionSeconds: 120 }, "Studio switch lost exact resume");
+    Assert(start.ForTranslation(other with { Episodes = [Ep(16, 2)] }) is { Season: 2, PositionSeconds: 0 }, "Season inherited position");
+    Assert(start.ForTranslation(chosen with { Episodes = [Ep(8), Ep(2)] }) is { Episode: 2, PositionSeconds: 0 }, "No wrap to earliest source");
+    Assert(start.ForTranslation(chosen with { Episodes = [] }) is null, "Empty studio is playable");
+    var ongoing = anime with { Status = "ongoing", EpisodesAired = 15 };
+    Assert(PlaybackStart.Select(ongoing, history, chosen) is { Episode: 17, PositionSeconds: 0 }, "Stale aired count selected a replay");
+    Assert(PlaybackStart.Select(anime, history with { Episode = 17 }, chosen) is { Episode: 17, PositionSeconds: 120 },
+        "Resume point lost after a gap");
+    return Task.CompletedTask;
+}
+
 static Secrets SessionSecrets(bool expired = false)
 {
     var secrets = new Secrets();
@@ -492,6 +701,19 @@ static Secrets SessionSecrets(bool expired = false)
     return secrets;
 }
 static HttpResponseMessage Ok(string body) => new(HttpStatusCode.OK) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
+sealed class TestRequestClock : TimeProvider
+{
+    private long _ticks;
+    public bool Pause { get; set; }
+    public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+    public override long GetTimestamp() => Interlocked.Read(ref _ticks);
+    public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+    {
+        if (Pause) return base.CreateTimer(callback, state, Timeout.InfiniteTimeSpan, period);
+        Interlocked.Add(ref _ticks, dueTime.Ticks);
+        return base.CreateTimer(callback, state, TimeSpan.Zero, period);
+    }
+}
 sealed class MockHandler(Func<HttpRequestMessage, Task<HttpResponseMessage>> send) : HttpMessageHandler
 {
     protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) => send(request);

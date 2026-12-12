@@ -19,7 +19,8 @@ if ($Publish) {
         $configurationPath = Write-BundledApplicationConfiguration $PSScriptRoot
         $versionArguments += '-p:BundledApplicationConfiguration=' + $configurationPath
     }
-    & dotnet publish $projectPath -c Release -p:Platform=x64 -o $outputPath @versionArguments
+    # Keep local source paths and debugging symbols out of distributable binaries.
+    & dotnet publish $projectPath -c Release -p:Platform=x64 -p:DebugType=None -p:DebugSymbols=false -o $outputPath @versionArguments
 } else {
     & dotnet build $projectPath -c $Configuration -p:Platform=x64 "-p:OutDir=$outputPath/" @versionArguments
 }

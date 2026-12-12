@@ -10,6 +10,7 @@ namespace WinShikiPlayer;
 public sealed partial class MainWindow
 {
     private readonly UISettings _systemAppearance = new();
+    private bool _themeResourcesRegistered;
     private static T Resource<T>(string key) => App.Resource<T>(key);
     private void Root_SizeChanged(object sender, SizeChangedEventArgs e)
     {
@@ -17,7 +18,7 @@ public sealed partial class MainWindow
         foreach (var button in Nav.Children.OfType<Button>())
             if (button.Content is StackPanel panel)
                 foreach (var text in panel.Children.OfType<TextBlock>()) text.Visibility = e.NewSize.Width < 1140 ? Visibility.Collapsed : Visibility.Visible;
-        SearchBox.Width = e.NewSize.Width < 1000 ? 190 : 230;
+        RecentPanel.Width = Math.Clamp(e.NewSize.Width - 100, 220, 580);
         HeroTitle.FontSize = e.NewSize.Width < 1000 ? 34 : 42;
     }
     private void Browse_SizeChanged(object sender, SizeChangedEventArgs e)
@@ -33,7 +34,7 @@ public sealed partial class MainWindow
     private void ConfigurePosterGrid(GridView grid)
     {
         if (grid.ItemsPanelRoot is not ItemsWrapGrid panel || grid.ActualWidth <= 0) return;
-        var dense = grid == AnimeGrid && _section is "catalog" or "library" && _services.Settings.CatalogView == "dense";
+        var dense = grid == AnimeGrid && HasViewOptions && CurrentView == "dense";
         var minimum = dense ? 120 : 180;
         var available = Math.Max(1, grid.ActualWidth - 20);
         var columns = Math.Max(1, (int)((available + 14) / (minimum + 14)));
@@ -59,12 +60,17 @@ public sealed partial class MainWindow
         Brush("LineBrush", palette.Foreground, palette.Dark ? (byte)26 : (byte)32);
         Brush("AccentBrush", palette.Accent); Brush("AccentInkBrush", palette.Dark ? 0x0B0A0Du : 0xFFFFFFu);
         Brush("ScoreBrush", palette.Dark ? 0xFFC857u : 0xB27B15u);
-        foreach (var key in new[] { "AccentFillColorDefaultBrush", "AccentFillColorSecondaryBrush", "AccentFillColorTertiaryBrush", "AccentButtonBackground", "AccentButtonBackgroundPointerOver", "AccentButtonBackgroundPressed", "SliderThumbBackground", "SliderTrackValueFill", "SliderTrackValueFillPointerOver", "SliderTrackValueFillPressed", "CheckBoxCheckBackgroundStrokeChecked", "CheckBoxCheckBackgroundFillChecked", "ToggleSwitchFillOn", "ToggleSwitchFillOnPointerOver", "ToggleSwitchFillOnPressed", "ComboBoxFocusedBorderBrush" })
-        { Root.Resources[key] = Resource<Brush>("AccentBrush"); Application.Current.Resources[key] = Resource<Brush>("AccentBrush"); }
-        Root.Resources["TextFillColorPrimaryBrush"] = Resource<Brush>("TextBrush");
-        Root.Resources["TextFillColorSecondaryBrush"] = Resource<Brush>("SecondaryBrush");
-        Application.Current.Resources["CardBackgroundFillColorDefaultBrush"] = Resource<Brush>("SurfaceBrush");
-        Application.Current.Resources["ContentDialogBackground"] = Resource<Brush>("SurfaceBrush");
+        // All aliases point to mutable brushes. Changing the palette only needs to update their colors.
+        if (!_themeResourcesRegistered)
+        {
+            foreach (var key in new[] { "AccentFillColorDefaultBrush", "AccentFillColorSecondaryBrush", "AccentFillColorTertiaryBrush", "AccentButtonBackground", "AccentButtonBackgroundPointerOver", "AccentButtonBackgroundPressed", "SliderThumbBackground", "SliderTrackValueFill", "SliderTrackValueFillPointerOver", "SliderTrackValueFillPressed", "CheckBoxCheckBackgroundStrokeChecked", "CheckBoxCheckBackgroundFillChecked", "ToggleSwitchFillOn", "ToggleSwitchFillOnPointerOver", "ToggleSwitchFillOnPressed", "ComboBoxFocusedBorderBrush" })
+            { Root.Resources[key] = Resource<Brush>("AccentBrush"); Application.Current.Resources[key] = Resource<Brush>("AccentBrush"); }
+            Root.Resources["TextFillColorPrimaryBrush"] = Resource<Brush>("TextBrush");
+            Root.Resources["TextFillColorSecondaryBrush"] = Resource<Brush>("SecondaryBrush");
+            Application.Current.Resources["CardBackgroundFillColorDefaultBrush"] = Resource<Brush>("SurfaceBrush");
+            Application.Current.Resources["ContentDialogBackground"] = Resource<Brush>("SurfaceBrush");
+            _themeResourcesRegistered = true;
+        }
         AppWindow.TitleBar.ButtonForegroundColor = palette.Dark ? Colors.White : Colors.Black;
         AppWindow.TitleBar.ButtonInactiveForegroundColor = Color(palette.Foreground, 122);
         AppWindow.TitleBar.BackgroundColor = Color(palette.Card); AppWindow.TitleBar.InactiveBackgroundColor = Color(palette.Card);
@@ -75,7 +81,7 @@ public sealed partial class MainWindow
     {
         foreach (var button in Nav.Children.OfType<Button>())
         {
-            var active = !detail && Equals(button.Tag, _section);
+            var active = !detail && Equals(button.Tag, IsOngoings ? "ongoings" : _section);
             button.Background = active ? Resource<Brush>("RaisedBrush") : new SolidColorBrush(Colors.Transparent);
             button.Foreground = Resource<Brush>(active ? "TextBrush" : "SecondaryBrush");
         }
@@ -91,7 +97,11 @@ public sealed partial class MainWindow
             var kicker = day.Key == today ? "СЕГОДНЯ" : day.Key == today.AddDays(1) ? "ЗАВТРА" : null;
             if (kicker is not null) section.Children.Add(new TextBlock { Text = kicker, Style = Resource<Style>("SectionLabel"), Foreground = Resource<Brush>("AccentBrush") });
             section.Children.Add(Heading(day.Key.ToString("dddd, d MMMM", System.Globalization.CultureInfo.GetCultureInfo("ru-RU"))));
-            var dayCards = day.Select(x => new AnimeCard(x.Anime, _services.Settings.ShikimoriHost, $"{x.NextEpisodeAt!.Value.ToLocalTime():HH:mm}", $"ЭП. {x.NextEpisode}")).ToList(); cards.AddRange(dayCards);
+            var dayCards = new System.Collections.ObjectModel.ObservableCollection<AnimeCard>(day.Select(x =>
+                new AnimeCard(x.Anime, _services.Settings.ShikimoriHost, $"{x.NextEpisodeAt!.Value.ToLocalTime():HH:mm}", $"ЭП. {x.NextEpisode}")
+                    { ListStatus = _listStatuses.GetValueOrDefault(x.Anime.Id) }));
+            _calendarDays.Add(dayCards);
+            cards.AddRange(dayCards);
             var grid = new GridView { ItemsSource = dayCards, ItemTemplate = Resource<DataTemplate>("ScheduleTemplate"), ItemContainerStyle = Resource<Style>("PosterItem"), IsItemClickEnabled = true, SelectionMode = ListViewSelectionMode.None };
             grid.ItemClick += Anime_Click; grid.Loaded += (_, _) => ConfigurePosterGrid(grid); grid.SizeChanged += PosterGrid_SizeChanged; section.Children.Add(grid); ExtraHomeSections.Children.Add(section);
         }

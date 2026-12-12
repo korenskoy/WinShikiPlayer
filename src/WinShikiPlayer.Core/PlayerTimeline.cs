@@ -2,6 +2,22 @@ namespace WinShikiPlayer.Core;
 
 public sealed record PlayerChapter(string Label, double Start, double End);
 
+public sealed class EpisodeAutoSkip
+{
+    private bool _openingSkipped, _endingSkipped;
+
+    public double? TakeTarget(double position, double duration, SkipRange? opening, SkipRange? ending)
+    {
+        var active = PlayerTimeline.Active(position, opening, ending);
+        if (active is null || !double.IsFinite(duration) || position > active.End - 0.5) return null;
+        ref var skipped = ref (active == opening ? ref _openingSkipped : ref _endingSkipped);
+        if (skipped || PlayerTimeline.SkipTarget(position, duration, opening, ending) is not { } target || target <= position)
+            return null;
+        skipped = true;
+        return target;
+    }
+}
+
 public static class PlayerTimeline
 {
     public static string Time(double seconds) => !double.IsFinite(seconds) || seconds < 0 ? "00:00" :

@@ -104,6 +104,7 @@ public sealed partial class MainWindow
 
     private void BeginFeature(string title)
     {
+        RememberBrowsePosition();
         BrowseView.Visibility = DetailView.Visibility = Visibility.Collapsed;
         FeatureView.Visibility = Visibility.Visible; FeatureContent.Children.Clear();
         var back = new Button { Content = "← Назад" };

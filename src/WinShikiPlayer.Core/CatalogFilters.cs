@@ -4,6 +4,8 @@ namespace WinShikiPlayer.Core;
 
 public sealed record CatalogFilters
 {
+    public const int PageSize = 50;
+    public const int MaxPages = 20;
     public List<string> Kinds { get; init; } = [];
     public List<string> Statuses { get; init; } = [];
     public List<int> Genres { get; init; } = [];
@@ -13,6 +15,7 @@ public sealed record CatalogFilters
     public List<string> Origins { get; init; } = [];
     public List<int> Studios { get; init; } = [];
     public List<string> MyList { get; init; } = [];
+    public bool ExcludeMyList { get; init; }
     public int MinimumScore { get; init; }
     public bool ExcludeCensored { get; init; }
     public bool LicensedOnly { get; init; }
@@ -20,9 +23,30 @@ public sealed record CatalogFilters
     public string Order { get; init; } = "popularity";
     public string? Search { get; init; }
 
+    public bool HasSearchCriteria => !string.IsNullOrWhiteSpace(Search) || Genres.Count > 0 ||
+        Studios.Count > 0 || Statuses.Count > 0 || Kinds.Count > 0 || MinimumScore > 0 || Season.Length > 0;
+
+    public Dictionary<string, string?> BrowseQuery(string section, int page)
+    {
+        var query = Query(page);
+        if (section == "releases") query["status"] = "ongoing";
+        if (section == "search")
+        {
+            query.Remove("mylist");
+            query.Remove("order");
+        }
+        if (section is "search" or "releases")
+        {
+            // The picker is populated by the REST genre endpoint, which returns legacy ids.
+            query["genre"] = query["genre_v2"];
+            query.Remove("genre_v2");
+        }
+        return query;
+    }
+
     public Dictionary<string, string?> Query(int page) => new()
     {
-        ["page"] = page.ToString(), ["limit"] = "30", ["search"] = Search, ["order"] = Order,
+        ["page"] = page.ToString(), ["limit"] = PageSize.ToString(), ["search"] = Search, ["order"] = Order,
         ["kind"] = string.Join(',', Kinds), ["status"] = string.Join(',', Statuses), ["genre_v2"] = string.Join(',', Genres),
         ["season"] = Season, ["rating"] = string.Join(',', Ratings), ["duration"] = string.Join(',', Durations), ["origin"] = string.Join(',', Origins),
         ["score"] = MinimumScore > 0 ? MinimumScore.ToString() : null, ["studio"] = string.Join(',', Studios),

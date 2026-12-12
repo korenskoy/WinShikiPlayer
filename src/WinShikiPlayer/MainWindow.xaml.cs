@@ -64,6 +64,8 @@ public sealed partial class MainWindow : Window
         await RunAsync(async () =>
         {
             await _services.InitializeAsync();
+            _recentSearches = new SearchHistory(_services.Store);
+            await _recentSearches.LoadAsync();
             ApplyTheme();
             _ready = true;
             _navigation.Restore(await _services.Store.ReadAsync<NavigationSnapshot>("navigation")); UpdateNavigationButtons();
@@ -110,9 +112,8 @@ public sealed partial class MainWindow : Window
                     var playbackCaption = (_detailWatchAction as Button)?.Content as string;
                     var suggestedEpisode = _detailSuggestedEpisode; var resumeSeconds = _detailResumeSeconds;
                     var watchedEpisodes = _detail.UserRate?.Episodes ?? 0;
-                    if (suggestedEpisode <= watchedEpisodes && (_detail.AvailableEpisodes == 0 || watchedEpisodes < _detail.AvailableEpisodes))
-                        throw new InvalidOperationException("Основное действие предлагает уже просмотренный эпизод.");
-                    if (playbackCaption?.EndsWith($"эпизод {suggestedEpisode}", StringComparison.Ordinal) != true)
+                    if (_detailWatchAction is Button { IsEnabled: true } && (suggestedEpisode < 1 ||
+                        playbackCaption?.EndsWith($"эпизод {suggestedEpisode}", StringComparison.Ordinal) != true))
                         throw new InvalidOperationException("Подпись просмотра не соответствует выбранному эпизоду.");
                     var expectedTrailers = TrailerCatalog.Select(await _services.Shikimori.VideosAsync(_detail.Id)).Count;
                     var trailerCards = _detailTrailers?.Children.Count ?? 0;
@@ -151,7 +152,9 @@ public sealed partial class MainWindow : Window
         _lifetime.Cancel();
         _systemAppearance.ColorValuesChanged -= SystemAppearance_Changed;
         _filterChange?.Cancel(); _chromeTimer?.Stop();
+        _searchDelay?.Cancel();
         _progressTimer?.Stop();
+        DetachStream();
         _mediaPlayer?.Dispose();
         _webView?.Close();
     }
@@ -179,49 +182,63 @@ public sealed partial class MainWindow : Window
     private async void Navigate_Click(object sender, RoutedEventArgs e)
     {
         if (!_ready || sender is not Button { Tag: string tag }) return;
-        await RunAsync(async () =>
-        {
-            _section = tag; _query = null; SearchBox.Text = "";
-            await LoadSectionAsync();
-        });
+        await RunAsync(() => OpenSectionAsync(tag));
     }
 
-    private async Task LoadSectionAsync(bool more = false, bool refresh = false)
+    private async Task LoadSectionAsync(bool more = false, bool refresh = false, bool focusSearch = false)
     {
+        _searchDelay?.Cancel();
+        _filterChange?.Cancel();
+        if (_section is not ("search" or "catalog")) _query = null;
         _loadCts?.Cancel();
         _loadCts = new();
         var ct = _loadCts.Token;
         _loading = true;
         if (!more)
         {
+            _browseEntry = null;
+            _refreshDetailRate = null;
+            _libraryEntries = null;
+            _calendarDays.Clear();
+            _browseItems.Clear();
+            _pageFailed = false;
+            ConfigureSectionHeader();
             await RecordNavigationAsync(new(_section, Search: _query));
+            ct.ThrowIfCancellationRequested();
             _page = 1; _cards.Clear(); _topics.Clear();
             _detail = null;
             FeatureView.Visibility = Visibility.Collapsed; FeatureToolbar.Children.Clear(); ExtraHomeSections.Children.Clear(); ExtraHomeSections.Visibility = Visibility.Collapsed;
             DetailView.Visibility = Visibility.Collapsed;
             BrowseView.Visibility = Visibility.Visible;
+            if (focusSearch && AppWindow.IsVisible) SearchBox.Focus(FocusState.Keyboard);
             Hero.Visibility = ContinueSection.Visibility = EmptyState.Visibility = Visibility.Collapsed;
             Notice.IsOpen = false;
-            BrowseScroll.ChangeView(null, 0, null);
+            BrowseScroll.ChangeView(null, 0, null, true);
         }
         var page = more ? _page + 1 : 1;
-        FilterPanel.Visibility = _section is "catalog" or "library" ? Visibility.Visible : Visibility.Collapsed;
-        SortOrder.Visibility = _section is "catalog" or "library" ? Visibility.Visible : Visibility.Collapsed;
+        UpdateFilterPanel();
+        SortOrder.Visibility = HasFilters && _section != "search" ? Visibility.Visible : Visibility.Collapsed;
         LibraryStatus.Visibility = Visibility.Collapsed;
         TopicsList.Visibility = _section == "social" ? Visibility.Visible : Visibility.Collapsed;
         FeatureToolbar.Visibility = _section == "social" ? Visibility.Visible : Visibility.Collapsed;
-        UpdateCatalogView();
+        if (!more) UpdateCatalogView();
         LoadMore.Visibility = Visibility.Collapsed;
-        Loading.Visibility = Visibility.Visible; Loading.IsActive = true;
+        LoadMore.Content = "Загрузить ещё";
+        if (more && _pageFailed) Notice.IsOpen = false;
+        Loading.Visibility = more ? Visibility.Collapsed : Visibility.Visible;
+        Loading.IsActive = !more;
+        if (more) StatusText.Text = "Загружаем следующую страницу…";
         SignInPrompt.Visibility = Visibility.Collapsed;
         GridTitle.Visibility = _section == "home" ? Visibility.Visible : Visibility.Collapsed;
         UpdateNavigationStyle();
-        (PageTitle.Text, PageSubtitle.Text) = _section switch
+        if (!more) (PageTitle.Text, PageSubtitle.Text) = _section switch
         {
             "home" => ("Ваша следующая история", "Откройте новое аниме или вернитесь к любимому."),
             "catalog" => (_query is null ? "Весь каталог" : $"Поиск: {_query}", "Тайтлы, которые стоит открыть"),
+            "search" => ("Поиск", "Введите название аниме или выберите жанр или студию. Ctrl+K вернёт курсор в поле поиска."),
+            "releases" => ("Релизы", ""),
             "library" => ("Мои списки", "Ваша библиотека Shikimori"),
-            "calendar" => ("Расписание онгоингов", "Ближайшие 7 дней · локальное время"),
+            "calendar" => ("Календарь", "Ближайшие 7 дней · локальное время"),
             "social" => ("Лента", "Обсуждения сообщества Shikimori"),
             "history" => ("История просмотра", "Продолжайте с того места, где остановились"),
             _ => ("WinShikiPlayer", "")
@@ -229,20 +246,32 @@ public sealed partial class MainWindow : Window
         try
         {
             await EnsureFiltersAsync(ct);
+            ct.ThrowIfCancellationRequested();
+            var statusesReady = true;
+            if (!more && _section is "catalog" or "search" or "releases") _pageFilters = _filters with { Search = _query };
+            if (!more && (_section is "catalog" or "calendar" or "releases" || _section == "search" && _pageFilters.HasSearchCriteria))
+                statusesReady = await EnsureListStatusesAsync(ct, refresh);
+            ct.ThrowIfCancellationRequested();
             List<AnimeCard> incoming = [];
             var hasMore = false;
             switch (_section)
             {
-                case "home":
                 case "catalog":
-                    var query = (_filters with { Search = _query }).Query(page);
-                    var home = _section == "home" ? await _services.Cache.GetAsync(_services.CacheKey("home:v2"), () => _services.Shikimori.HomeAsync(ct), TimeSpan.FromMinutes(5), refresh) : null;
-                    var animes = home?.Trending ?? await _services.Cache.GetAsync(_services.CacheKey("catalog:" + ShikimoriClient.Query(query)),
-                        async () => await _services.Shikimori.EnrichPostersAsync(await _services.Shikimori.CatalogAsync(query, ct), ct), TimeSpan.FromMinutes(10), refresh);
-                    if (_section == "catalog" && _filters.Ascending) animes = animes.AsEnumerable().Reverse().ToList();
+                case "search":
+                case "releases":
+                    if (_section == "search")
+                    {
+                        if (!more) RenderSearchSuggestions();
+                        if (!_pageFilters.HasSearchCriteria) break;
+                    }
+                    (incoming, page, hasMore) = await LoadBrowsePageAsync(page, refresh, ct);
+                    break;
+                case "home":
+                    var home = await _services.Cache.GetAsync(_services.CacheKey("home:v2"), () => _services.Shikimori.HomeAsync(ct), TimeSpan.FromMinutes(5), refresh);
+                    var animes = home.Trending;
                     ct.ThrowIfCancellationRequested();
-                    incoming = animes.Select(Card).ToList(); hasMore = _section == "catalog" && animes.Count == 30;
-                    if (_section == "home" && !more)
+                    incoming = animes.Select(Card).ToList();
+                    if (!more)
                     {
                         _featured = animes.FirstOrDefault();
                         if (_featured is not null)
@@ -254,11 +283,6 @@ public sealed partial class MainWindow : Window
                         }
                         var history = await _services.History.LoadAsync();
                         ct.ThrowIfCancellationRequested();
-                        AnimeCard ContinueCard(Anime current, WatchEntry? saved)
-                        {
-                            var start = PlaybackStart.Select(current, saved);
-                            return Card(current, start.CanResume ? $"Эпизод {start.Episode} · {TimeSpan.FromSeconds(start.PositionSeconds):mm\\:ss}" : $"Следующий · эпизод {start.Episode}");
-                        }
                         var continuing = history.Take(8).Select(x => ContinueCard(x.Anime, x)).ToList();
                         if (_services.Auth.IsSignedIn)
                         {
@@ -271,12 +295,9 @@ public sealed partial class MainWindow : Window
                         }
                         ContinueGrid.ItemsSource = continuing.DistinctBy(x => x.Anime.Id).Take(8).ToList();
                         ContinueSection.Visibility = continuing.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
-                        if (home is not null)
-                        {
-                            ExtraHomeSections.Visibility = Visibility.Visible;
-                            await AddAnimeSectionAsync(ExtraHomeSections, "Новые серии", home.NewEpisodes, ct);
-                            await AddAnimeSectionAsync(ExtraHomeSections, "Для вас", home.Recommendations, ct);
-                        }
+                        ExtraHomeSections.Visibility = Visibility.Visible;
+                        await AddAnimeSectionAsync(ExtraHomeSections, "Новые серии", home.NewEpisodes, ct);
+                        await AddAnimeSectionAsync(ExtraHomeSections, "Для вас", home.Recommendations, ct);
                         await _services.Store.WriteAsync("home-cache", animes);
                     }
                     break;
@@ -286,12 +307,16 @@ public sealed partial class MainWindow : Window
                     var user = await CurrentUserAsync(ct);
                     var allLibrary = await _services.Cache.GetAsync(_services.CacheKey("library:" + user.Id),
                         () => _services.Shikimori.CompleteLibraryAsync(user.Id, ct), TimeSpan.FromMinutes(15), refresh);
+                    ct.ThrowIfCancellationRequested();
+                    _libraryEntries = allLibrary;
+                    SetListStatuses(user.Id, allLibrary.Select(x => (x.Anime.Id, x.Status)));
                     var filteredLibrary = (_filters with { Search = _query }).FilterLibrary(allLibrary, SelectedTag(LibraryStatus));
                     _libraryCount = filteredLibrary.Count;
                     BuildLibraryTabs(allLibrary);
-                    var library = filteredLibrary.Skip((page - 1) * 60).Take(60).ToList();
+                    var loadedIds = _cards.Select(x => x.Anime.Id).ToHashSet();
+                    var library = filteredLibrary.Where(x => !loadedIds.Contains(x.Anime.Id)).Take(60).ToList();
                     ct.ThrowIfCancellationRequested();
-                    incoming = library.Select(x => Card(x.Anime with { UserRate = new(x.Id, x.Score, x.Status, x.Episodes) }, $"{StatusLabel(x.Status)} · {x.Episodes}/{x.Anime.Episodes} эп.")).ToList();
+                    incoming = library.Select(LibraryCard).ToList();
                     hasMore = filteredLibrary.Count > page * 60;
                     PageSubtitle.Text = $"{filteredLibrary.Count} из {allLibrary.Count} тайтлов · библиотека Shikimori";
                     break;
@@ -339,19 +364,38 @@ public sealed partial class MainWindow : Window
                 incoming = incoming.Select(x => posters.TryGetValue(x.Anime.Id, out var match) ? x with { Anime = x.Anime with { Image = match.Image } } : x).ToList();
             }
             ct.ThrowIfCancellationRequested();
-            var fresh = incoming.Where(card => !_cards.Any(x => x.Anime.Id == card.Anime.Id)).ToList();
-            foreach (var card in fresh) _cards.Add(card);
-            if (more && fresh.Count == 0 && _section != "social") hasMore = false;
-            if (_cards.Count == 0 && _topics.Count == 0 && EmptyState.Visibility != Visibility.Visible)
+            var existing = _cards.Select(x => x.Anime.Id).ToHashSet();
+            var fresh = incoming.Where(card => existing.Add(card.Anime.Id)).ToList();
+            if (_section is "catalog" or "releases" && _pageFilters.Ascending)
+                foreach (var card in fresh) _cards.Insert(0, card);
+            else foreach (var card in fresh) _cards.Add(card);
+            if (more && fresh.Count == 0 && _section is "history" or "library") hasMore = false;
+            var emptySearch = _section == "search" && !_pageFilters.HasSearchCriteria;
+            if (_cards.Count == 0 && _topics.Count == 0 && EmptyState.Visibility != Visibility.Visible && !emptySearch)
                 ShowEmpty("Ничего не найдено", "Попробуйте изменить запрос или сбросить фильтры.");
+            if (_cards.Count > 0) EmptyState.Visibility = Visibility.Collapsed;
             _page = page;
+            _pageFailed = false;
             if (_section == "catalog" && _query is null) PageTitle.Text = $"Весь каталог · {_cards.Count}";
             if (_section == "library") PageTitle.Text = $"Мои списки · {_libraryCount}";
-            PageSubtitle.Visibility = _section is "catalog" or "library" ? Visibility.Collapsed : Visibility.Visible;
+            if (_section == "search" && !emptySearch) PageTitle.Text = $"Поиск · {_cards.Count}";
+            if (_section == "releases") PageTitle.Text = $"Релизы · {_cards.Count}";
+            PageSubtitle.Visibility = HasFilters && !emptySearch ? Visibility.Collapsed : Visibility.Visible;
             RefreshCatalogTools(); ConfigurePosterGrid(AnimeGrid);
             LoadMore.Visibility = hasMore ? Visibility.Visible : Visibility.Collapsed;
             StatusText.Text = $"WinShikiPlayer · {(_section == "social" ? _topics.Count : _cards.Count)} записей";
             if (_section == "library") StatusText.Text = $"Показано {_cards.Count} из {_libraryCount} тайтлов";
+            if (!statusesReady) StatusText.Text += " · Не удалось загрузить отметки из списков";
+            _browseEntry = _navigation.Current;
+        }
+        catch (Exception) when (ct.IsCancellationRequested) { }
+        catch (Exception) when (more && _section is "search" or "catalog" or "releases")
+        {
+            _pageFailed = true;
+            StatusText.Text = "Не удалось загрузить следующую страницу";
+            LoadMore.Content = "Повторить загрузку страницы";
+            LoadMore.Visibility = Visibility.Visible;
+            throw;
         }
         catch (Exception ex) when (ex is not OperationCanceledException && _section == "home" && !more)
         {
@@ -366,6 +410,12 @@ public sealed partial class MainWindow : Window
         {
             if (!ct.IsCancellationRequested) { _loading = false; Loading.IsActive = false; Loading.Visibility = Visibility.Collapsed; }
         }
+    }
+
+    private AnimeCard ContinueCard(Anime current, WatchEntry? saved)
+    {
+        var start = PlaybackStart.Select(current, saved);
+        return Card(current, start.CanResume ? $"Эпизод {start.Episode} · {TimeSpan.FromSeconds(start.PositionSeconds):mm\\:ss}" : $"Следующий · эпизод {start.Episode}");
     }
 
     private AnimeCard Card(Anime anime) => new(anime, _services.Settings.ShikimoriHost);
@@ -383,6 +433,7 @@ public sealed partial class MainWindow : Window
     }
     private void UpdateAccount()
     {
+        if (_services.User is null || _statusUser != _services.User.Id) SetListStatuses(null, []);
         ToolTipService.SetToolTip(AccountButton, _services.User?.Nickname ?? "Войти в Shikimori");
         AccountInitial.Text = _services.User?.Nickname.FirstOrDefault().ToString().ToUpperInvariant() ?? "?";
         if (RemoteUri(_services.User?.Avatar) is { } avatar) { AccountAvatar.Fill = new ImageBrush { ImageSource = new BitmapImage(avatar), Stretch = Stretch.UniformToFill }; AccountInitial.Visibility = Visibility.Collapsed; }
@@ -393,15 +444,9 @@ public sealed partial class MainWindow : Window
         if (!_ready) return;
         _services.Auth.ReceiveProtocolCallback(uri); Activate();
     }
-    private async void Search_Submitted(AutoSuggestBox sender, AutoSuggestBoxQuerySubmittedEventArgs args)
-    {
-        if (!_ready) return;
-        await RunAsync(async () => { _section = "catalog"; _query = args.QueryText.Trim(); if (_query.Length == 0) _query = null; await LoadSectionAsync(); });
-    }
-    private void Search_Invoked(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args) { SearchBox.Focus(FocusState.Keyboard); args.Handled = true; }
     private async void Refresh_Click(object sender, RoutedEventArgs e) { if (_ready) await RunAsync(() => LoadSectionAsync(refresh: true)); }
     private async void LoadMore_Click(object sender, RoutedEventArgs e) { if (_ready && !_loading) await RunAsync(() => LoadSectionAsync(true)); }
-    private async void Sort_Changed(object sender, SelectionChangedEventArgs e) { if (_ready && !_buildingFilters && _section is "catalog" or "library") await RunAsync(async () => { await SaveFiltersAsync(); await LoadSectionAsync(); }); }
+    private async void Sort_Changed(object sender, SelectionChangedEventArgs e) { if (_ready && !_buildingFilters && _section is "catalog" or "library" or "releases") await RunAsync(async () => { await SaveFiltersAsync(); await LoadSectionAsync(); }); }
     private async void LibraryStatus_Changed(object sender, SelectionChangedEventArgs e) { if (_ready && _section == "library") await RunAsync(() => LoadSectionAsync()); }
     private async void ApplyFilters_Click(object sender, RoutedEventArgs e) { if (_ready) await RunAsync(async () => { await SaveFiltersAsync(); await LoadSectionAsync(); }); }
     private async void ResetFilters_Click(object sender, RoutedEventArgs e)
@@ -409,18 +454,24 @@ public sealed partial class MainWindow : Window
         if (!_ready) return;
         await RunAsync(async () =>
         {
-            await _services.Store.WriteAsync("filters-" + _section, new CatalogFilters());
-            _filtersScope = null; _query = null; SearchBox.Text = "";
+            var section = _section;
+            await _services.Store.WriteAsync("filters-" + section, DefaultFilters(section));
+            if (_section != section) return;
+            _filtersScope = null;
+            if (section != "search") _query = null;
             await LoadSectionAsync();
         });
     }
-    private async void Anime_Click(object sender, ItemClickEventArgs args) { if (args.ClickedItem is AnimeCard card) await RunAsync(() => ShowDetailAsync(card.Anime)); }
+    private async void Anime_Click(object sender, ItemClickEventArgs args)
+    {
+        if (args.ClickedItem is AnimeCard card) await RunAsync(() => OpenCardAsync(card));
+    }
     private async void Hero_Click(object sender, RoutedEventArgs e) { if (_featured is not null) await RunAsync(() => ShowDetailAsync(_featured)); }
     private async void Topic_Click(object sender, ItemClickEventArgs args)
     {
         if (args.ClickedItem is Topic topic) await RunAsync(() => ShowTopicAsync(topic.Id));
     }
     private static void OpenBrowser(Uri uri) => Process.Start(new ProcessStartInfo(uri.AbsoluteUri) { UseShellExecute = true });
-    private static string StatusLabel(string status) => status switch
+    internal static string StatusLabel(string status) => status switch
     { "watching" => "Смотрю", "planned" => "Запланировано", "completed" => "Просмотрено", "on_hold" => "Отложено", "dropped" => "Брошено", "rewatching" => "Пересматриваю", _ => status };
 }

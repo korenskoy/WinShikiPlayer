@@ -29,7 +29,7 @@ public sealed class FlexibleStringConverter : JsonConverter<string>
 }
 
 public sealed record AnimeImage(string? Original, string? Preview);
-public sealed record NamedItem(int Id, string Name, string? Russian);
+public sealed record NamedItem(int Id, string Name, string? Russian, string? EntryType = null);
 public sealed record UserRate(int Id, int Score, string Status, int Episodes);
 public sealed record User(int Id, string Nickname, string? Avatar, string? Url);
 public sealed record Anime
@@ -67,6 +67,10 @@ public sealed record Anime
 
 public sealed record AnimeCard(Anime Anime, string Host, string? Note = null, string? Badge = null)
 {
+    public string? ListStatus { get; init; }
+    public string? EpisodeBadge { get; init; }
+    public bool HasNewEpisodes { get; init; }
+    public bool IsRelease { get; init; }
     public string Title => Anime.Title;
     public string Subtitle => Anime.Name;
     public string Meta => Note ?? Anime.Meta;
@@ -99,7 +103,12 @@ public static class TextFormatting
 public sealed record AppSettings
 {
     public string ShikimoriHost { get; set; } = "https://shikimori.io";
-    public string KodikHost { get; set; } = "https://kodik-api.com";
+    public static IReadOnlyList<string> KodikHostPresets { get; } = Array.AsReadOnly(new[]
+    {
+        "kodik-api.com",
+        "v1.kod-api.com"
+    });
+    public string KodikHost { get; set; } = "https://" + KodikHostPresets[0];
     public string ClientId { get; set; } = "";
     public string RedirectUri { get; set; } = "winshikiplayer://oauth";
     public string UserAgent { get; set; } = "WinShikiPlayer";
@@ -124,6 +133,8 @@ public sealed record AppSettings
     public double SubtitleBackgroundOpacity { get; set; } = 0.35;
     public int SubtitleMaxLines { get; set; } = 3;
     public string CatalogView { get; set; } = "grid";
+    public string SearchView { get; set; } = "grid";
+    public bool ShowReleases { get; set; }
     public bool NetworkLogsEnabled { get; set; }
     public static string ValidateHost(string value)
     {

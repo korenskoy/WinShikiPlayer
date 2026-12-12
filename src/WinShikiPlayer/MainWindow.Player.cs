@@ -27,6 +27,10 @@ public sealed partial class MainWindow
     private int _playingTranslationId;
     private readonly StreamRecovery _streamRecovery = new();
     private long _streamRevision;
+    private Action? _detachStreamEvents;
+    private bool _streamReady;
+    private bool CanUseTimeline => _streamReady && !_preparingPlayback && !_usingWeb;
+    private EpisodeAutoSkip _autoSkip = new();
     private string _playerPreferredQuality = "auto";
     private readonly Dictionary<string, EpisodeProgress> _diagnosticProgress = [];
 
@@ -39,10 +43,18 @@ public sealed partial class MainWindow
         var translations = await _services.Kodik.SearchAsync(anime.Id, ct);
         ct.ThrowIfCancellationRequested();
         if (translations.Count == 0) throw new InvalidOperationException("Для этого тайтла в Kodik пока нет доступных серий.");
-        resume ??= PlaybackStart.Select(anime, (await _services.History.LoadAsync()).FirstOrDefault(x => x.Anime.Id == anime.Id)).ToWatchEntry(anime);
+        if (resume is null)
+        {
+            var history = (await _services.History.LoadAsync()).FirstOrDefault(x => x.Anime.Id == anime.Id);
+            var desired = PlaybackStart.Select(anime, history);
+            var preferred = desired.PreferredTranslation(translations);
+            resume = preferred is null ? null : PlaybackStart.Select(anime, history, preferred).ToWatchEntry(anime, preferred);
+            if (resume is null) throw new InvalidOperationException("Нет доступных источников.");
+        }
         var requested = new PlaybackStart(resume.Episode, resume.Season, resume.PositionSeconds, resume.TranslationId);
-        var translation = translations.FirstOrDefault(x => x.Id == resume.TranslationId && requested.FindEpisode(x.Episodes) is not null)
-            ?? translations.FirstOrDefault(x => requested.FindEpisode(x.Episodes) is not null)
+        var translation = translations.FirstOrDefault(x => (resume.TranslationId == 0 || x.Id == resume.TranslationId)
+                && x.Episodes.Any(ep => ep.Number == resume.Episode && ep.Season == resume.Season))
+            ?? (resume.TranslationId == 0 ? translations.FirstOrDefault(x => requested.FindEpisode(x.Episodes) is not null) : null)
             ?? throw new InvalidOperationException($"Эпизод {requested.Episode} пока недоступен в Kodik.");
         ct.ThrowIfCancellationRequested();
         await StopPlaybackAsync(closeWindow: false);
@@ -65,22 +77,52 @@ public sealed partial class MainWindow
         await PlaySelectedAsync();
     }
 
-    private MediaPlayer CreateMediaPlayer()
+    private MediaPlayer CreateMediaPlayer() => new()
     {
-        var player = new MediaPlayer { AutoPlay = true, Volume = _services.Settings.PlayerVolume, IsMuted = _playerDiagnostic };
-        player.MediaOpened += (_, _) => DispatcherQueue.TryEnqueue(() =>
+        AutoPlay = true, Volume = _services.Settings.PlayerVolume, IsMuted = _playerDiagnostic
+    };
+
+    private void DetachStream()
+    {
+        _streamReady = false;
+        _streamRevision++;
+        _detachStreamEvents?.Invoke();
+        _detachStreamEvents = null;
+        if (_mediaPlayer is not null) _mediaPlayer.Source = null;
+    }
+
+    private void AttachStreamEvents(MediaPlayer player)
+    {
+        // A callback queued by the previous source can run after Source has changed.
+        var revision = _streamRevision;
+        bool IsCurrent() => revision == _streamRevision && !_usingWeb && _playingEpisode is not null;
+        void Opened(MediaPlayer sender, object args) => DispatcherQueue.TryEnqueue(() =>
         {
-            if (_playingEpisode is null || _usingWeb) return;
+            if (!IsCurrent() || _streamReady) return;
             var duration = player.PlaybackSession.NaturalDuration.TotalSeconds;
             if (_pendingPosition > 0 && _pendingPosition < duration - 5)
                 player.PlaybackSession.Position = TimeSpan.FromSeconds(_pendingPosition);
             _pendingPosition = 0;
             player.PlaybackSession.PlaybackRate = _playerSpeed;
-            _preparingPlayback = false; PlayerStatus.Text = "";
+            _streamReady = true; _preparingPlayback = false; PlayerStatus.Text = "";
         });
-        player.MediaFailed += (_, args) => DispatcherQueue.TryEnqueue(async () => await RunAsync(() => RecoverStreamAsync(args.ErrorMessage)));
-        player.MediaEnded += (_, _) => DispatcherQueue.TryEnqueue(async () => await RunAsync(HandleEpisodeEndedAsync));
-        return player;
+        void Failed(MediaPlayer sender, MediaPlayerFailedEventArgs args) => DispatcherQueue.TryEnqueue(async () =>
+        {
+            if (IsCurrent()) await RunAsync(() => RecoverStreamAsync(args.ErrorMessage));
+        });
+        void Ended(MediaPlayer sender, object args) => DispatcherQueue.TryEnqueue(async () =>
+        {
+            if (IsCurrent() && CanUseTimeline) await RunAsync(HandleEpisodeEndedAsync);
+        });
+        player.MediaOpened += Opened;
+        player.MediaFailed += Failed;
+        player.MediaEnded += Ended;
+        _detachStreamEvents = () =>
+        {
+            player.MediaOpened -= Opened;
+            player.MediaFailed -= Failed;
+            player.MediaEnded -= Ended;
+        };
     }
 
     private void SetEpisodes()
@@ -97,8 +139,6 @@ public sealed partial class MainWindow
         if (_playingAnime is not { } anime || EpisodePicker.SelectedItem is not KodikEpisode episode) return;
         var translation = TranslationPicker.SelectedItem as KodikTranslation;
         var wasPlaying = _mediaPlayer?.PlaybackSession.PlaybackState == MediaPlaybackState.Playing;
-        _mediaPlayer?.Pause();
-        await SaveProgressAsync();
         _playCts?.Cancel(); _playCts = new(); var ct = _playCts.Token;
         var resume = _resume; _resume = null;
         _preparingPlayback = true;
@@ -106,6 +146,9 @@ public sealed partial class MainWindow
         if (_playingEpisode is null) { PlayerTitle.Text = anime.Title; PlayerEpisodeLabel.Text = $"ЭП {episode.Number:00}"; }
         try
         {
+            _mediaPlayer?.Pause();
+            await SaveProgressAsync();
+            ct.ThrowIfCancellationRequested();
             var position = resume is not null && resume.Episode == episode.Number && resume.Season == episode.Season ? resume.PositionSeconds : 0;
             if (position <= 1)
             {
@@ -118,7 +161,6 @@ public sealed partial class MainWindow
             ct.ThrowIfCancellationRequested();
             // Commit only after resolution succeeds: a failed studio/episode
             // request must leave the previous picture, position and source intact.
-            _mediaPlayer!.Source = null;
             _webView?.Close(); _webView = null; WebPlayerHost.Children.Clear();
             WebPlayerHost.Visibility = Visibility.Collapsed; NativePlayer.Visibility = Visibility.Visible; _usingWeb = false;
             _playingEpisode = episode; _playingTranslationId = translation?.Id ?? 0;
@@ -132,7 +174,7 @@ public sealed partial class MainWindow
             SetStream((VideoStream)QualityPicker.SelectedItem);
             await InitializeSubtitlesAsync();
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
         {
             if (ct.IsCancellationRequested) return;
             _preparingPlayback = false;
@@ -155,19 +197,28 @@ public sealed partial class MainWindow
     private void SetStream(VideoStream stream, bool resetRecovery = true)
     {
         if (_mediaPlayer is null) return;
-        _streamRevision++;
-        if (resetRecovery) _streamRecovery.Reset();
-        _mediaPlayer.Source = MediaSource.CreateFromUri(stream.Uri);
+        var source = MediaSource.CreateFromUri(stream.Uri);
+        DetachStream();
+        _preparingPlayback = true;
+        if (resetRecovery)
+        {
+            _streamRecovery.Reset();
+            _autoSkip = new();
+        }
+        AttachStreamEvents(_mediaPlayer);
+        _mediaPlayer.Source = source;
         _mediaPlayer.Play();
     }
     private async Task RecoverStreamAsync(string error)
     {
-        if (_playingAnime is null || _usingWeb || QualityPicker.SelectedItem is not VideoStream current) return;
+        if (_playingAnime is null || _usingWeb || _preparingPlayback && _streamReady ||
+            QualityPicker.SelectedItem is not VideoStream current) return;
+        if (_streamReady) _pendingPosition = _mediaPlayer?.PlaybackSession.Position.TotalSeconds ?? 0;
+        _streamReady = false;
         _preparingPlayback = false;
         var revision = _streamRevision; var ct = _playCts?.Token ?? default;
         var recovery = _streamRecovery.Next(current, _resolved?.Streams ?? []);
         if (recovery is null) { PlayerStatus.Text = "Поток недоступен. Повторите загрузку или откройте веб-плеер в меню «Ещё»."; ToolTipService.SetToolTip(PlayerStatus, error); RevealPlayerChrome(); return; }
-        _pendingPosition = Math.Max(_pendingPosition, _mediaPlayer?.PlaybackSession.Position.TotalSeconds ?? 0);
         if (recovery.Delay > TimeSpan.Zero) await Task.Delay(recovery.Delay, ct);
         if (ct.IsCancellationRequested || _streamRevision != revision || _playingAnime is null || _usingWeb) return;
         if (recovery.Fallback)
@@ -191,9 +242,8 @@ public sealed partial class MainWindow
                 finally { _changingPickers = false; }
                 throw new InvalidOperationException($"Эпизод {current.Number} недоступен в этой озвучке. Текущая озвучка сохранена.");
             }
-            await SaveProgressAsync();
             _prefetch?.Reset();
-            if (_playingEpisode is { } ep && _mediaPlayer is not null)
+            if (CanUseTimeline && _playingEpisode is { } ep && _mediaPlayer is not null)
                 _resume = new(_playingAnime, ep.Number, _mediaPlayer.PlaybackSession.Position.TotalSeconds, 0, DateTimeOffset.UtcNow, Season: ep.Season);
             _changingPickers = true; try { SetEpisodes(); } finally { _changingPickers = false; }
             await PlaySelectedAsync();
@@ -203,8 +253,8 @@ public sealed partial class MainWindow
     { if (!_changingPickers && _playingAnime is not null) await RunAsync(PlaySelectedAsync); }
     private void Quality_Changed(object sender, SelectionChangedEventArgs e)
     {
-        if (_changingPickers || _usingWeb || QualityPicker.SelectedItem is not VideoStream stream || _mediaPlayer is null) return;
-        _pendingPosition = _mediaPlayer.PlaybackSession.Position.TotalSeconds;
+        if (_changingPickers || _usingWeb || _preparingPlayback || QualityPicker.SelectedItem is not VideoStream stream || _mediaPlayer is null) return;
+        if (CanUseTimeline) _pendingPosition = _mediaPlayer.PlaybackSession.Position.TotalSeconds;
         _playerPreferredQuality = stream.Quality;
         if (!_playerDiagnostic) _services.Settings.PreferredQuality = stream.Quality;
         SetStream(stream);
@@ -214,22 +264,24 @@ public sealed partial class MainWindow
     {
         await RunAsync(async () =>
         {
-            if (_usingWeb || _mediaPlayer is null || _playingEpisode is null) return;
+            if (!CanUseTimeline || _mediaPlayer is null || _playingEpisode is null) return;
             var session = _mediaPlayer.PlaybackSession;
             var position = session.Position.TotalSeconds;
             var duration = session.NaturalDuration.TotalSeconds;
-            if (_services.Settings.AutoSkipChapters)
+            var revision = _streamRevision;
+            if (_services.Settings.AutoSkipChapters && session.PlaybackState == MediaPlaybackState.Playing)
             {
-                if (PlayerTimeline.SkipTarget(position, duration, _resolved?.Opening, _resolved?.Ending) is { } target) SeekPlayer(target);
+                if (_autoSkip.TakeTarget(position, duration, _resolved?.Opening, _resolved?.Ending) is { } target) SeekPlayer(target);
             }
             await SaveProgressAsync();
-            if (duration > 0 && position / duration >= 0.9 && _services.Auth.IsSignedIn) await MarkWatchedAsync();
+            if (CanUseTimeline && _streamRevision == revision && duration > 0 && position / duration >= 0.9 && _services.Auth.IsSignedIn)
+                await MarkWatchedAsync();
         });
     }
 
     private async Task SaveProgressAsync()
     {
-        if (_usingWeb || _playingAnime is null || _playingEpisode is null || _mediaPlayer is null) return;
+        if (!_streamReady || _usingWeb || _playingAnime is null || _playingEpisode is null || _mediaPlayer is null) return;
         var position = _mediaPlayer.PlaybackSession.Position.TotalSeconds;
         var duration = _mediaPlayer.PlaybackSession.NaturalDuration.TotalSeconds;
         if (position < 1 || duration <= 0) return;
@@ -239,7 +291,12 @@ public sealed partial class MainWindow
         if (_playerDiagnostic) { _diagnosticProgress[point.Key] = point; return; }
         var completed = _markedWatched;
         await _progressWrite.WaitAsync();
-        try { if (!completed) await _services.Progress.SaveAsync(point); await _services.History.SaveAsync(entry); }
+        try
+        {
+            if (!completed) await _services.Progress.SaveAsync(point);
+            if (_playingAnime?.Id == entry.Anime.Id) entry = entry with { Anime = _playingAnime };
+            await _services.History.SaveAsync(entry);
+        }
         finally { _progressWrite.Release(); }
     }
 
@@ -252,28 +309,34 @@ public sealed partial class MainWindow
         var position = _usingWeb ? 0 : _mediaPlayer?.PlaybackSession.Position.TotalSeconds ?? 0;
         var duration = _usingWeb ? 0 : _mediaPlayer?.PlaybackSession.NaturalDuration.TotalSeconds ?? 0;
         var translation = _playingTranslationId;
+        await _progressWrite.WaitAsync();
         try
         {
             if (_services.Auth.IsSignedIn)
             {
                 var user = await CurrentUserAsync();
-                var watched = Math.Max(anime.UserRate?.Episodes ?? 0, episode.Number);
-                var status = anime.Status == "released" && anime.Episodes > 0 && watched >= anime.Episodes ? "completed" : "watching";
-                var rate = await _services.Shikimori.SaveRateAsync(user.Id, anime, status, anime.UserRate?.Score ?? 0, watched);
-                await _services.Cache.ClearAsync();
-                var updated = anime with { UserRate = rate };
-                if (_playingAnime?.Id == anime.Id && _playingEpisode == episode) { _playingAnime = updated; PlayerStatus.Text = "Просмотр синхронизирован с Shikimori ✓"; }
-                if (_detail?.Id == anime.Id) _detail = updated;
+                if (_playingAnime?.Id == anime.Id) anime = _playingAnime;
+                var rate = await _services.Shikimori.MarkEpisodeWatchedAsync(user.Id, anime, episode.Number);
+                if (rate != anime.UserRate)
+                {
+                    anime = anime with { UserRate = rate };
+                    ApplyRateChange(anime);
+                    await _services.Cache.ClearAsync();
+                }
+                if (_playingAnime?.Id == anime.Id && _playingEpisode == episode)
+                    PlayerStatus.Text = "Просмотр синхронизирован с Shikimori ✓";
             }
             else PlayerStatus.Text = "Просмотр сохранён на этом компьютере ✓";
             await _services.Progress.SaveAsync(new(anime.Id, episode.Season, episode.Number, Math.Max(2, duration), Math.Max(2, duration), DateTimeOffset.UtcNow));
             await _services.History.SaveAsync(new(anime, episode.Number, position, duration, DateTimeOffset.UtcNow, translation, episode.Season));
         }
         catch { if (_playingAnime?.Id == anime.Id && _playingEpisode == episode) _markedWatched = false; throw; }
+        finally { _progressWrite.Release(); }
     }
 
     private async Task NextEpisodeAsync()
     {
+        if (_preparingPlayback) return;
         if (NextAvailableEpisode() is { } next)
         {
             _changingPickers = true; EpisodePicker.SelectedItem = next; _changingPickers = false;
@@ -283,13 +346,13 @@ public sealed partial class MainWindow
     }
     private async Task HandleEpisodeEndedAsync()
     {
-        if (_playingAnime is null || _usingWeb) return;
+        if (_playingAnime is null || !CanUseTimeline) return;
         var revision = _streamRevision;
         await SaveProgressAsync();
-        if (_streamRevision != revision) return;
+        if (_streamRevision != revision || !CanUseTimeline) return;
         try { await MarkWatchedAsync(); }
         catch (Exception) { PlayerStatus.Text = "Не удалось синхронизировать просмотр. Повторите отметку в меню «Ещё»."; }
-        if (_streamRevision == revision && _services.Settings.AutoNext) await NextEpisodeAsync();
+        if (_streamRevision == revision && CanUseTimeline && _services.Settings.AutoNext) await NextEpisodeAsync();
     }
     private KodikEpisode? NextAvailableEpisode() => _playingEpisode is { } current
         ? EpisodePicker.Items.Cast<KodikEpisode>().FirstOrDefault(x => x.Season == current.Season && x.Number == current.Number + 1)
@@ -317,7 +380,10 @@ public sealed partial class MainWindow
     private async Task StopPlaybackAsync(bool closeWindow = true)
     {
         _playerChoiceFlyout?.Hide(); PlayerSubtitlesFlyout.Hide(); PlayerMoreFlyout.Hide();
+        _playCts?.Cancel(); _progressTimer?.Stop();
+        _preparingPlayback = true;
         await SaveProgressAsync();
+        DetachStream();
         _chromeTimer?.Stop();
         _adjustingVolume = false; _volumePointerId = null;
         if (_mediaPlayer is not null)
@@ -327,11 +393,8 @@ public sealed partial class MainWindow
             await PersistPlayerPreferencesAsync();
         }
         ResetSubtitles();
-        _playCts?.Cancel(); _progressTimer?.Stop();
-        _streamRevision++; _streamRecovery.Reset();
+        _streamRecovery.Reset();
         _prefetch?.Reset(); _preparingPlayback = false; PlayerBuffering.IsActive = false;
-        _mediaPlayer?.Pause();
-        if (_mediaPlayer is not null) _mediaPlayer.Source = null;
         _webView?.Close(); _webView = null; WebPlayerHost.Children.Clear();
         _playingAnime = null; _playingEpisode = null; _playingTranslationId = 0; _resolved = null; _resume = null; _usingWeb = false;
         PlayerView.Visibility = Visibility.Collapsed;

@@ -90,7 +90,7 @@ function Assert-PackageContents([string]$PackagePath, [string]$Version) {
         foreach ($required in @('AppxManifest.xml', 'App.xbf', 'MainWindow.xbf', 'Controls/SeekIcon.xbf', 'resources.pri', 'WinShikiPlayer.exe', 'libass.dll', 'AppxSignature.p7x')) {
             if ($required -notin $names) { throw ('В MSIX отсутствует обязательный файл: ' + $required) }
         }
-        if ($names | Where-Object { $_ -match '(?i)(\.local\.json|\.pfx|\.dpapi|\.log)$|(^|/)(history|settings|navigation|subtitle-offsets|playback-progress|cache-[^/]+)\.json$|(^|/)\.git/' }) {
+        if ($names | Where-Object { $_ -match '(?i)(\.local\.json|\.pfx|\.dpapi|\.pdb|\.log)$|(^|/)(history|search-history|watch-history|settings|session|tokens|oauth-session|navigation|subtitle-offsets|playback-progress|episode-progress|home-cache|ui-error|(?:cache|filters)-[^/]+)\.json$|(^|/)\.git/' }) {
             throw 'В MSIX обнаружены локальная конфигурация, ключи или пользовательские данные.'
         }
         $reader = [IO.StreamReader]::new($archive.GetEntry('AppxManifest.xml').Open())

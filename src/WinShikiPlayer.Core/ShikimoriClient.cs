@@ -17,10 +17,40 @@ public class ApiException(HttpStatusCode status) : Exception(status switch
     public HttpStatusCode Status { get; } = status;
 }
 
-public sealed partial class ShikimoriClient(HttpClient http, AppSettings settings, AuthService auth)
+public sealed partial class ShikimoriClient(HttpClient http, AppSettings settings, AuthService auth, TimeProvider? clock = null)
 {
     private readonly SemaphoreSlim _requests = new(1, 1);
-    private DateTimeOffset _lastRequest;
+    private readonly TimeProvider _clock = clock ?? TimeProvider.System;
+    private readonly Queue<long> _requestStarts = new();
+    private long? _lastRequest;
+    private static readonly TimeSpan MinimumInterval = TimeSpan.FromMilliseconds(350);
+    private static readonly TimeSpan RequestWindow = TimeSpan.FromMinutes(1);
+    private const int RequestsPerWindow = 90;
+
+    // Called under _requests for each REST and GraphQL attempt, including retries.
+    private async Task WaitForRequestSlotAsync(CancellationToken ct)
+    {
+        while (true)
+        {
+            ct.ThrowIfCancellationRequested();
+            var now = _clock.GetTimestamp();
+            while (_requestStarts.TryPeek(out var first) && _clock.GetElapsedTime(first, now) >= RequestWindow)
+                _requestStarts.Dequeue();
+            var wait = _lastRequest is { } last ? MinimumInterval - _clock.GetElapsedTime(last, now) : TimeSpan.Zero;
+            if (_requestStarts.Count >= RequestsPerWindow)
+            {
+                var untilFree = RequestWindow - _clock.GetElapsedTime(_requestStarts.Peek(), now);
+                if (untilFree > wait) wait = untilFree;
+            }
+            if (wait <= TimeSpan.Zero)
+            {
+                _requestStarts.Enqueue(now);
+                _lastRequest = now;
+                return;
+            }
+            await Task.Delay(TimeSpan.FromMilliseconds(Math.Ceiling(wait.TotalMilliseconds)), _clock, ct);
+        }
+    }
     public Task<List<Anime>> CatalogAsync(Dictionary<string, string?> query, CancellationToken ct = default) =>
         SendAsync<List<Anime>>("api/animes?" + Query(query), ct: ct);
     public Task<Anime> AnimeAsync(int id, CancellationToken ct = default) => SendAsync<Anime>($"api/animes/{id}", ct: ct);
@@ -40,6 +70,20 @@ public sealed partial class ShikimoriClient(HttpClient http, AppSettings setting
             anime.UserRate is null ? HttpMethod.Post : HttpMethod.Patch, payload, ct);
     }
 
+    public async Task<UserRate> MarkEpisodeWatchedAsync(int userId, Anime anime, int episode, CancellationToken ct = default)
+    {
+        if (episode <= 0) throw new ArgumentOutOfRangeException(nameof(episode));
+        var final = anime.Episodes > 0 && episode == anime.Episodes;
+        if (anime.UserRate is not { } rate)
+            return await SaveRateAsync(userId, anime, final ? "completed" : "watching", 0, episode, ct);
+        if (episode <= rate.Episodes) return rate;
+
+        // A progress update must not overwrite a rating or list change made elsewhere.
+        var changes = new Dictionary<string, string> { ["episodes"] = episode.ToString() };
+        if (final && rate.Status != "completed") changes["status"] = "completed";
+        return await SendAsync<UserRate>($"api/v2/user_rates/{rate.Id}", HttpMethod.Patch, new { user_rate = changes }, ct);
+    }
+
     private async Task<T> SendAsync<T>(string path, HttpMethod? method = null, object? body = null, CancellationToken ct = default)
     {
         method ??= HttpMethod.Get;
@@ -56,9 +100,7 @@ public sealed partial class ShikimoriClient(HttpClient http, AppSettings setting
             HttpResponseMessage response;
             try
             {
-                var remaining = TimeSpan.FromMilliseconds(350) - (DateTimeOffset.UtcNow - _lastRequest);
-                if (remaining > TimeSpan.Zero) await Task.Delay(remaining, ct);
-                _lastRequest = DateTimeOffset.UtcNow;
+                await WaitForRequestSlotAsync(ct);
                 response = await http.SendAsync(request, ct);
             }
             finally { _requests.Release(); }

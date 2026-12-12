@@ -50,7 +50,8 @@ public sealed partial class MainWindow
     {
         if (_mediaPlayer is null || _playingAnime is null) return;
         var session = _mediaPlayer.PlaybackSession;
-        var duration = session.NaturalDuration.TotalSeconds; var position = session.Position.TotalSeconds;
+        var duration = CanUseTimeline ? session.NaturalDuration.TotalSeconds : 0;
+        var position = CanUseTimeline ? session.Position.TotalSeconds : 0;
         SeekTimeline.Update(duration, position, _resolved?.Opening, _resolved?.Ending);
         PlaybackTime.Text = $"{PlayerTimeline.Time(position)} / {PlayerTimeline.Time(duration)}";
         var playing = session.PlaybackState == MediaPlaybackState.Playing;
@@ -72,11 +73,11 @@ public sealed partial class MainWindow
         DubButton.IsEnabled = !_preparingPlayback && TranslationPicker.Items.Count > 0;
         QualityButton.IsEnabled = !_usingWeb && !_preparingPlayback && QualityPicker.Items.Count > 0;
         SpeedButton.IsEnabled = !_usingWeb; SeekTimeline.IsHitTestVisible = !_usingWeb && duration > 0;
-        PlayPauseButton.IsEnabled = !_usingWeb; EpisodesButton.IsEnabled = !_preparingPlayback;
+        PlayPauseButton.IsEnabled = CanUseTimeline; EpisodesButton.IsEnabled = !_preparingPlayback;
         SeekTimeline.Visibility = PlayerTransport.Visibility = _usingWeb ? Visibility.Collapsed : Visibility.Visible;
         WebPlayerHost.Margin = _usingWeb ? new Thickness(0, 84, 0, 68) : new Thickness(0);
         SubtitlesButton.IsEnabled = !_usingWeb && !_preparingPlayback;
-        var active = PlayerTimeline.Active(position, _resolved?.Opening, _resolved?.Ending);
+        var active = CanUseTimeline ? PlayerTimeline.Active(position, _resolved?.Opening, _resolved?.Ending) : null;
         SkipOpening.Visibility = !_usingWeb && active is not null && active == _resolved?.Opening ? Visibility.Visible : Visibility.Collapsed;
         SkipEnding.Visibility = !_usingWeb && active is not null && active != _resolved?.Opening ? Visibility.Visible : Visibility.Collapsed;
         var next = NextAvailableEpisode();
@@ -102,13 +103,13 @@ public sealed partial class MainWindow
     private void Video_DoubleTapped(object sender, DoubleTappedRoutedEventArgs e) { Fullscreen_Click(sender, new()); e.Handled = true; }
     private void PlayPause_Click(object sender, RoutedEventArgs e)
     {
-        if (_mediaPlayer is null || _usingWeb) return;
+        if (_mediaPlayer is null || !CanUseTimeline) return;
         if (_mediaPlayer.PlaybackSession.PlaybackState == MediaPlaybackState.Playing) _mediaPlayer.Pause(); else _mediaPlayer.Play();
         RevealPlayerChrome();
     }
     private void SeekPlayer(double position)
     {
-        if (_mediaPlayer is null || _usingWeb) return;
+        if (_mediaPlayer is null || !CanUseTimeline) return;
         _mediaPlayer.PlaybackSession.Position = TimeSpan.FromSeconds(PlayerTimeline.Clamp(position, _mediaPlayer.PlaybackSession.NaturalDuration.TotalSeconds));
         RevealPlayerChrome();
     }
@@ -188,7 +189,7 @@ public sealed partial class MainWindow
         {
             if (_playingAnime is null || EpisodePicker.SelectedItem is not KodikEpisode selected) return;
             _services.Resolver.Invalidate(selected.Link);
-            if (_playingEpisode is { } ep) _resume = new(_playingAnime, ep.Number, _mediaPlayer?.PlaybackSession.Position.TotalSeconds ?? 0, 0, DateTimeOffset.UtcNow, _playingTranslationId, ep.Season);
+            if (_playingEpisode is { } ep) _resume = new(_playingAnime, ep.Number, CanUseTimeline ? _mediaPlayer!.PlaybackSession.Position.TotalSeconds : _pendingPosition, 0, DateTimeOffset.UtcNow, _playingTranslationId, ep.Season);
             await PlaySelectedAsync();
         });
     }

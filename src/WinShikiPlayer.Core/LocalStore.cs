@@ -33,6 +33,13 @@ public sealed class LocalStore
         finally { _gate.Release(); }
     }
 
+    public async Task RemoveAsync(string name)
+    {
+        await _gate.WaitAsync();
+        try { File.Delete(Path.Combine(_directory, name + ".json")); }
+        finally { _gate.Release(); }
+    }
+
     public async Task RemoveCacheAsync()
     {
         await _gate.WaitAsync();

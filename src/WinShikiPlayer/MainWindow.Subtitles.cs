@@ -76,7 +76,12 @@ public sealed partial class MainWindow
         var preferred = PreferredSubtitleLanguage();
         foreach (var group in candidates.GroupBy(x => x.LanguageCode).OrderByDescending(x => x.Key == preferred))
         {
-            SubtitleChoices.Children.Add(new TextBlock { Text = SubtitleLanguages.GroupTitle(group.Key), FontSize = 10, CharacterSpacing = 150, Opacity = 0.55, Margin = new(10, 8, 10, 2) });
+            SubtitleChoices.Children.Add(new TextBlock
+            {
+                Text = SubtitleLanguages.GroupTitle(group.Key), FontSize = 10, CharacterSpacing = 150,
+                FontWeight = Microsoft.UI.Text.FontWeights.Bold, Foreground = new SolidColorBrush(Microsoft.UI.Colors.White),
+                Opacity = 0.5, Margin = new(10, 8, 10, 2)
+            });
             foreach (var candidate in group) Row(candidate.StudioName, candidate, candidate.Title);
         }
     }

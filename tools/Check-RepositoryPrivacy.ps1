@@ -10,7 +10,7 @@ $paths = @(([string]::Join("`n", $trackedOutput) -split "`0") | Where-Object { $
 if ($paths.Count -eq 0) { throw 'The Git index is empty. Stage the intended source files first.' }
 
 # Check the index, including force-added files. Never print file contents or values.
-$forbidden = '(?i)(^|/)(artifacts|output|\.reference|\.codex|\.agents|bin|obj|LocalState|LocalCache)(/|$)|\.local\.json$|\.(pfx|p12|pem|key|snk|dpapi|cer|crt|msix|msixbundle|appx|appxbundle|zip|7z|log|dmp)$|(^|/)\.env($|\.)|(^|/)(settings|session|tokens|oauth-session|history|watch-history|playback-progress|episode-progress|navigation|subtitle-offsets|home-cache|ui-error)\.json$|(^|/)(cache-|filters-)[^/]*\.json$'
+$forbidden = '(?i)(^|/)(artifacts|output|\.reference|\.codex|\.agents|bin|obj|LocalState|LocalCache)(/|$)|\.local\.json$|\.(pfx|p12|pem|key|snk|dpapi|cer|crt|msix|msixbundle|appx|appxbundle|zip|7z|log|dmp)$|(^|/)\.env($|\.)|(^|/)(settings|session|tokens|oauth-session|history|search-history|watch-history|playback-progress|episode-progress|navigation|subtitle-offsets|home-cache|ui-error)\.json$|(^|/)(cache-|filters-)[^/]*\.json$'
 $blocked = @($paths | Where-Object { $_ -ne '.env.example' -and $_ -match $forbidden })
 if ($blocked.Count) { $blocked | ForEach-Object { Write-Output ('Blocked private/build file: ' + ($_ -replace '[\r\n]', '?')) }; throw 'Private or generated files are staged.' }
 $ignored = @($paths | & git -C $repositoryRoot -c core.quotepath=false check-ignore --no-index --stdin)
