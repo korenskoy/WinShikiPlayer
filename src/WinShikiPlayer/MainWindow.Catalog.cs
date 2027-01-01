@@ -13,6 +13,7 @@ public sealed partial class MainWindow
     private StackPanel _studioRows = null!;
     private CatalogFilters _filters = new();
     private string? _filtersScope;
+    private bool _genreMigrationPending;
     private bool _buildingFilters;
     private TextBox _seasonFilter = null!;
     private NumberBox _scoreFilter = null!;
@@ -23,9 +24,9 @@ public sealed partial class MainWindow
 
     private AnimeCard LibraryCard(LibraryEntry entry)
     {
-        var (progress, hasNew) = PosterEpisodes.Progress(entry);
+        var (progress, hasNew) = LibraryProgress(entry);
         var anime = entry.Anime with { UserRate = new(entry.Id, entry.Score, entry.Status, entry.Episodes) };
-        return Card(anime, StatusLabel(entry.Status)) with
+        return Card(anime, LibraryNote(entry)) with
         {
             ListStatus = entry.Status, EpisodeBadge = progress, HasNewEpisodes = hasNew
         };
@@ -37,6 +38,14 @@ public sealed partial class MainWindow
         var index = _libraryEntries.FindIndex(x => x.Anime.Id == anime.Id);
         if (anime.UserRate is { } rate)
         {
+            // The detail endpoint returns REST IDs. Keep the GraphQL genres used by Matches.
+            if (index >= 0) anime = anime with { Genres = _libraryEntries[index].Anime.Genres };
+            else
+            {
+                var ids = new CatalogFilters { Genres = anime.Genres.Select(x => x.Id).ToList() }
+                    .TryMigrateGenres(anime.Genres, _searchGenres)?.Genres ?? [];
+                anime = anime with { Genres = _searchGenres.Where(x => ids.Contains(x.Id)).ToList() };
+            }
             var item = new LibraryEntry(rate.Id, rate.Score, rate.Status, rate.Episodes, anime, DateTimeOffset.UtcNow);
             if (index >= 0) _libraryEntries[index] = item;
             else _libraryEntries.Add(item);
@@ -44,7 +53,7 @@ public sealed partial class MainWindow
         else if (index >= 0) _libraryEntries.RemoveAt(index);
 
         BuildLibraryTabs(_libraryEntries);
-        var filtered = (_filters with { Search = _query }).FilterLibrary(_libraryEntries, SelectedTag(LibraryStatus));
+        var filtered = PinnedFirst((_filters with { Search = _query }).FilterLibrary(_libraryEntries, SelectedTag(LibraryStatus)));
         _libraryCount = filtered.Count;
         // Keep the current order until an explicit reload so a rate change cannot move the viewport.
         var visible = _cards.FirstOrDefault(x => x.Anime.Id == anime.Id);
@@ -69,18 +78,66 @@ public sealed partial class MainWindow
     {
         if (!HasFilters || _filtersScope == _section) return;
         var scope = _section;
-        var filters = await _services.Store.ReadAsync<CatalogFilters>("filters-" + scope) ?? DefaultFilters(scope);
-        var genres = await _services.Cache.GetAsync(_services.CacheKey("genres:v2"), () => _services.Shikimori.GenresAsync(ct), TimeSpan.FromDays(7));
-        var studios = await _services.Cache.GetAsync(_services.CacheKey("studios"), () => _services.Shikimori.StudiosAsync(ct), TimeSpan.FromDays(7));
+        var filters = scope == "catalog" && _temporaryCatalog is not null ? _temporaryCatalog :
+            await _services.Store.ReadAsync<CatalogFilters>("filters-" + scope) ?? DefaultFilters(scope);
+        async Task<List<T>> ReferenceAsync<T>(string key, Func<Task<List<T>>> fetch)
+        {
+            try { return await _services.Cache.GetAsync(_services.CacheKey(key), fetch, TimeSpan.FromDays(7), cacheable: x => x.Count > 0); }
+            catch (Exception ex) when (!ct.IsCancellationRequested && ex is HttpRequestException or ApiException or InvalidOperationException or System.Text.Json.JsonException or TaskCanceledException)
+            { return []; }
+        }
+        var genres = await ReferenceAsync("genres:graphql", () => _services.Shikimori.GenresAsync(ct));
+        ct.ThrowIfCancellationRequested();
+        var pending = false;
+        if (scope == "catalog" && _temporaryCatalog is not null) filters = filters with { GenresV2 = true };
+        if (!filters.GenresV2 && (filters.Genres.Count > 0 || filters.ExcludedGenres.Count > 0))
+        {
+            var legacy = genres.Count == 0 ? [] :
+                await ReferenceAsync("genres:v2", () => _services.Shikimori.LegacyGenresAsync(ct));
+            ct.ThrowIfCancellationRequested();
+            var migrated = filters.TryMigrateGenres(legacy, genres);
+            if (migrated is null)
+            {
+                pending = true;
+                filters = filters with { Genres = [], ExcludedGenres = [] };
+            }
+            else
+            {
+                filters = migrated;
+                await _services.Store.WriteAsync("filters-" + scope, filters);
+                ct.ThrowIfCancellationRequested();
+            }
+        }
+        var studios = await ReferenceAsync("studios", () => _services.Shikimori.StudiosAsync(ct));
         ct.ThrowIfCancellationRequested();
         _buildingFilters = true;
         try
         {
+            _genreMigrationPending = pending;
             _filters = filters; _filtersScope = scope; FilterContent.Children.Clear(); _facets.Clear();
             _searchGenres = genres.Where(x => x.EntryType is null || x.EntryType.Equals("anime", StringComparison.OrdinalIgnoreCase)).ToList();
             if (_searchGenres.Count == 0) _searchGenres = genres;
             _searchStudios = studios;
-            Facet("Жанры", "genre", _searchGenres.OrderBy(x => x.Russian ?? x.Name).Select(x => (x.Id.ToString(), x.Russian ?? x.Name)), filters.Genres.Select(x => x.ToString()), expanded: false);
+            void Retry(string title)
+            {
+                FilterContent.Children.Add(ActionButton($"Повторить · {title}", async () =>
+                {
+                    _filtersScope = null;
+                    await LoadSectionAsync();
+                }));
+            }
+            if (pending)
+            {
+                FilterContent.Children.Add(new TextBlock { Text = "Старые жанры пока не сопоставлены. Изменения фильтров временные.", TextWrapping = TextWrapping.Wrap });
+                Retry("перенос жанров");
+            }
+            else if (genres.Count == 0) Retry("жанры");
+            if (studios.Count == 0) Retry("студии");
+            _facets["genre"] = [];
+            foreach (var group in _searchGenres.GroupBy(x => x.Kind?.ToLowerInvariant() switch
+                     { "theme" => "Темы", "demographic" => "Аудитория", _ => "Жанры" }))
+                Facet(group.Key, "genre", group.OrderBy(x => x.Russian ?? x.Name).Select(x => (x.Id.ToString(), x.Russian ?? x.Name)),
+                    filters.Genres.Select(x => x.ToString()), expanded: false);
             var seasons = filters.Season.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
             var years = Enumerable.Range(DateTime.Now.Year - 6, 7).Reverse().Select(x => (x.ToString(), x.ToString())).ToArray();
             (string, string)[] eras = [("2023_2024", "2023–2024"), ("2018_2022", "2018–2022"), ("2010_2017", "2010–2017"), ("2000_2010", "2000–2010"), ("1990_1999", "1990-е годы"), ("1980_1989", "1980-е годы"), ("1900_1979", "Более старые")];
@@ -97,6 +154,29 @@ public sealed partial class MainWindow
             var advanced = new StackPanel { Spacing = 16 };
             _seasonFilter = new TextBox { Header = "Другие годы и сезоны", Text = string.Join(',', seasons.Except(years.Select(x => x.Item1)).Except(eras.Select(x => x.Item1))), PlaceholderText = "fall_2026, 2020_2024" };
             _seasonFilter.LostFocus += FilterValue_Changed; advanced.Children.Add(_seasonFilter);
+            var start = new NumberBox { Header = "Год от", Minimum = 1900, Maximum = DateTime.Now.Year + 5, Value = DateTime.Now.Year };
+            var end = new NumberBox { Header = "Год до", Minimum = 1900, Maximum = DateTime.Now.Year + 5, Value = DateTime.Now.Year };
+            var season = new ComboBox { Header = "Сезон", SelectedIndex = -1 };
+            foreach (var (tag, label) in new[] { ("", "Весь год"), ("winter", "Зима"), ("spring", "Весна"), ("summer", "Лето"), ("fall", "Осень") })
+                season.Items.Add(new ComboBoxItem { Tag = tag, Content = label });
+            season.SelectedIndex = 0;
+            advanced.Children.Add(start);
+            advanced.Children.Add(end);
+            advanced.Children.Add(season);
+            var applyPeriod = new Button { Content = "Задать период" };
+            applyPeriod.Click += (_, _) =>
+            {
+                if (!double.IsFinite(start.Value) || !double.IsFinite(end.Value)) return;
+                int first = (int)Math.Min(start.Value, end.Value), last = (int)Math.Max(start.Value, end.Value);
+                var part = SelectedTag(season);
+                _seasonFilter.Text = string.IsNullOrEmpty(part) ? (first == last ? first.ToString() : $"{first}_{last}")
+                    : string.Join(',', Enumerable.Range(first, last - first + 1).Select(year => $"{part}_{year}"));
+                _buildingFilters = true;
+                try { foreach (var box in _facets["year"].Concat(_facets["era"])) box.IsChecked = false; }
+                finally { _buildingFilters = false; }
+                FilterValue_Changed(applyPeriod, new());
+            };
+            advanced.Children.Add(applyPeriod);
             var extras = scope is "search" or "releases" ? FilterContent : advanced;
             if (scope != "search")
             {
@@ -132,7 +212,7 @@ public sealed partial class MainWindow
                 {
                     "releases" => option.Tag is not ("ranked" or "popularity" or "aired_on" or "episodes"),
                     "library" => option.Tag is "popularity" or "ranked_random",
-                    _ => option.Tag is "rate_score" or "rate_updated"
+                    _ => option.Tag is "rate_progress" or "rate_score" or "rate_updated"
                 };
                 option.Visibility = hidden ? Visibility.Collapsed : Visibility.Visible;
             }
@@ -162,8 +242,28 @@ public sealed partial class MainWindow
         {
             var box = new CheckBox { Content = item.Label, Tag = item.Key, IsChecked = chosen.Contains(item.Key), Style = Resource<Style>("FilterCheck") };
             box.Checked += FilterValue_Changed; box.Unchecked += FilterValue_Changed; boxes.Add(box); rows.Children.Add(box);
+            if (key is "genre" or "kind")
+            {
+                var excluded = new CheckBox { Content = "Без · " + item.Label, Tag = "!" + item.Key, Style = Resource<Style>("FilterCheck"),
+                    IsChecked = key == "kind" ? _filters.ExcludedKinds.Contains(item.Key) : _filters.ExcludedGenres.Contains(int.Parse(item.Key)) };
+                void Uncheck(CheckBox other)
+                {
+                    var previous = _buildingFilters;
+                    _buildingFilters = true;
+                    try { other.IsChecked = false; } finally { _buildingFilters = previous; }
+                }
+                box.Checked -= FilterValue_Changed;
+                box.Checked += (_, _) => Uncheck(excluded);
+                box.Checked += FilterValue_Changed;
+                excluded.Checked += (_, _) => Uncheck(box);
+                excluded.Checked += FilterValue_Changed;
+                excluded.Unchecked += FilterValue_Changed;
+                boxes.Add(excluded);
+                rows.Children.Add(excluded);
+            }
         }
-        _facets[key] = boxes;
+        if (key == "genre") _facets[key].AddRange(boxes);
+        else _facets[key] = boxes;
         UIElement content = rows;
         if (boxes.Count > 16) content = new ScrollViewer { Content = rows, MaxHeight = 300, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled };
         (parent ?? FilterContent).Children.Add(SidebarSection(title, content, expanded));
@@ -223,14 +323,21 @@ public sealed partial class MainWindow
         if (_filtersScope != _section) return;
         _filters = new()
         {
-            Kinds = FacetValues("kind"), Statuses = FacetValues("status"), Genres = FacetValues("genre").Select(int.Parse).ToList(),
+            GenresV2 = true,
+            Kinds = FacetValues("kind").Where(x => !x.StartsWith('!')).ToList(),
+            ExcludedKinds = FacetValues("kind").Where(x => x.StartsWith('!')).Select(x => x[1..]).ToList(),
+            Statuses = FacetValues("status"),
+            Genres = _searchGenres.Count == 0 ? _filters.Genres : FacetValues("genre").Where(x => !x.StartsWith('!')).Select(int.Parse).ToList(),
+            ExcludedGenres = _searchGenres.Count == 0 ? _filters.ExcludedGenres : FacetValues("genre").Where(x => x.StartsWith('!')).Select(x => int.Parse(x[1..])).ToList(),
             Ratings = FacetValues("rating"), Durations = FacetValues("duration"), Origins = FacetValues("origin"), Studios = _selectedStudios.Order().ToList(),
             MyList = FacetValues("mylist").Where(x => x != "absent").ToList(), ExcludeMyList = FacetValues("mylist").Contains("absent"),
             Season = string.Join(',', FacetValues("year").Concat(FacetValues("era")).Concat(_seasonFilter.Text.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)).Distinct()),
             MinimumScore = double.IsFinite(_scoreFilter.Value) ? (int)_scoreFilter.Value : 0, ExcludeCensored = _excludeCensored.IsChecked == true,
             LicensedOnly = _licensed.IsChecked == true, Ascending = _ascending.IsChecked == true, Order = SelectedTag(SortOrder) ?? "popularity"
         };
-        await _services.Store.WriteAsync("filters-" + _section, _filters); RefreshCatalogTools();
+        if (_temporaryCatalog is not null && _section == "catalog") _temporaryCatalog = _filters;
+        else if (!_genreMigrationPending) await _services.Store.WriteAsync("filters-" + _section, _filters);
+        RefreshCatalogTools();
     }
     private void UpdateActiveFilters()
     {
@@ -266,7 +373,7 @@ public sealed partial class MainWindow
         SortChips.Visibility = SortMenuButton.Visibility = _section == "search" ? Visibility.Collapsed : Visibility.Visible;
         ViewOptionsBorder.Visibility = HasViewOptions ? Visibility.Visible : Visibility.Collapsed;
         SortChips.Children.Clear();
-        (string, string)[] options = _section == "library" ? [("rate_updated", "обновлено"), ("rate_score", "моя оценка"), ("name", "название")] : [("ranked", "по рейтингу"), ("aired_on", "по году"), ("popularity", "по популярности")];
+        (string, string)[] options = _section == "library" ? [("rate_updated", "обновлено"), ("rate_progress", "прогресс"), ("rate_score", "моя оценка"), ("name", "название")] : [("ranked", "по рейтингу"), ("aired_on", "по году"), ("popularity", "по популярности")];
         foreach (var (key, title) in options)
         {
             var active = SelectedTag(SortOrder) == key;
@@ -290,6 +397,7 @@ public sealed partial class MainWindow
             var button = new Button { Content = $"{item.Content}  {count}", Style = Resource<Style>("ChipButton"), FontSize = 12, Padding = new(12, 7, 12, 7), Background = Resource<Brush>(active ? "AccentBrush" : "SurfaceBrush"), Foreground = Resource<Brush>(active ? "AccentInkBrush" : "SecondaryBrush") };
             button.Click += (_, _) => LibraryStatus.SelectedItem = item; LibraryTabs.Children.Add(button);
         }
+        AddLibraryActions();
     }
     private void UpdateCatalogView()
     {

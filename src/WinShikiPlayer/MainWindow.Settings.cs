@@ -1,5 +1,6 @@
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Windows.ApplicationModel.DataTransfer;
 using WinShikiPlayer.Core;
 
 namespace WinShikiPlayer;
@@ -47,10 +48,24 @@ public sealed partial class MainWindow
             redirect.SelectedItem = settings.RedirectUri;
             var kodik = new TextBox { Header = "Домен API Kodik", Text = settings.KodikHost };
             var theme = new ComboBox { Header = "Оформление", HorizontalAlignment = HorizontalAlignment.Stretch };
-            foreach (var (label, value) in AppPalette.All.Select(x => (x.Name, x.Id)).Concat(new[] { ("Авто · Otaku", "auto.otaku"), ("Авто · Plum", "auto.plum") }))
+            foreach (var (label, value) in AppPalette.All.Select(x => (x.Name, x.Id)).Concat(new[] { ("Авто · Otaku", "auto.otaku"), ("Авто · Plum", "auto.plum"), ("Своя пара", "auto.custom") }))
                 theme.Items.Add(new ComboBoxItem { Content = label, Tag = value });
             var themeId = settings.Theme switch { "Dark" => "midnight", "Light" => "paper", "System" => "auto.otaku", _ => settings.Theme };
             theme.SelectedItem = theme.Items.Cast<ComboBoxItem>().FirstOrDefault(x => Equals(x.Tag, themeId)) ?? theme.Items[0];
+            ComboBox PaletteChoice(bool dark, string selected)
+            {
+                var palettes = AppPalette.All.Where(x => x.Dark == dark).ToArray();
+                return new ComboBox { Header = dark ? "Тёмная тема" : "Светлая тема", ItemsSource = palettes,
+                    DisplayMemberPath = "Name", SelectedItem = palettes.FirstOrDefault(x => x.Id == selected) ?? palettes[0] };
+            }
+            var light = PaletteChoice(false, settings.LightTheme);
+            var dark = PaletteChoice(true, settings.DarkTheme);
+            var romaji = new ToggleSwitch { Header = "Предпочитать ромадзи русским названиям", IsOn = settings.PreferRomaji };
+            var sync = new ComboBox { Header = "Синхронизация с Shikimori", HorizontalAlignment = HorizontalAlignment.Stretch };
+            foreach (var (key, label) in new[] { ("manual", "Вручную"), ("listedOnly", "Только для моих списков"), ("addWhileWatching", "Добавлять при просмотре") })
+                sync.Items.Add(new ComboBoxItem { Tag = key, Content = label });
+            sync.SelectedItem = sync.Items.Cast<ComboBoxItem>().FirstOrDefault(x => Equals(x.Tag, settings.ProgressSync)) ?? sync.Items[0];
+            var gaps = new ToggleSwitch { Header = "Хранить серии после пропуска на этом компьютере", IsOn = settings.KeepEpisodeGaps };
             var autoNext = new ToggleSwitch { Header = "Следующая серия автоматически", IsOn = settings.AutoNext };
             var autoSkip = new ToggleSwitch { Header = "Автопропуск опенинга и эндинга", IsOn = settings.AutoSkipChapters };
             var preferredQuality = new ComboBox { Header = "Качество по умолчанию", ItemsSource = new[] { "auto", "1080", "720", "480", "360" }, SelectedItem = settings.PreferredQuality };
@@ -75,14 +90,21 @@ public sealed partial class MainWindow
                 themeCards.Children.Add(card);
             }
             panel.Children.Add(themeCards);
-            foreach (var (title, id) in new[] { ("Авто · Otaku", "auto.otaku"), ("Авто · Plum", "auto.plum") })
+            foreach (var (title, id) in new[] { ("Авто · Otaku", "auto.otaku"), ("Авто · Plum", "auto.plum"), ("Своя пара", "auto.custom") })
             {
                 var button = new Button { Content = title, Tag = id, Style = Resource<Style>("ChipButton"), Background = Resource<Microsoft.UI.Xaml.Media.Brush>(id == themeId ? "AccentBrush" : "SurfaceBrush") };
                 button.Click += (_, _) => { theme.SelectedItem = theme.Items.Cast<ComboBoxItem>().First(x => Equals(x.Tag, id)); foreach (var card in themeCards.Children.OfType<Button>()) card.BorderBrush = Resource<Microsoft.UI.Xaml.Media.Brush>("LineBrush"); foreach (var item in autoThemes.Children.OfType<Button>()) item.Background = Resource<Microsoft.UI.Xaml.Media.Brush>(Equals(item.Tag, id) ? "AccentBrush" : "SurfaceBrush"); };
                 autoThemes.Children.Add(button);
             }
             panel.Children.Add(autoThemes);
-            var playback = new StackPanel { Spacing = 14 }; playback.Children.Add(SettingsToggleRow(autoNext)); playback.Children.Add(SettingsToggleRow(autoSkip)); playback.Children.Add(preferredQuality);
+            var pair = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12 };
+            pair.Children.Add(light); pair.Children.Add(dark);
+            void ShowPair() => pair.Visibility = SelectedTag(theme) == "auto.custom" ? Visibility.Visible : Visibility.Collapsed;
+            theme.SelectionChanged += (_, _) => ShowPair();
+            ShowPair();
+            panel.Children.Add(pair);
+            panel.Children.Add(SettingsToggleRow(romaji));
+            var playback = new StackPanel { Spacing = 14 }; playback.Children.Add(SettingsToggleRow(autoNext)); playback.Children.Add(SettingsToggleRow(autoSkip)); playback.Children.Add(preferredQuality); playback.Children.Add(sync); playback.Children.Add(SettingsToggleRow(gaps));
             panel.Children.Add(SidebarSection("Плеер", playback, true));
             var subtitleOptions = new StackPanel { Spacing = 14 };
             foreach (var control in new UIElement[] { subtitleLanguage, studioStyle, subtitleFont, subtitleSize, subtitlePosition }) subtitleOptions.Children.Add(control is ToggleSwitch toggle ? SettingsToggleRow(toggle) : control);
@@ -95,9 +117,37 @@ public sealed partial class MainWindow
             defaultApps.Click += (_, _) => { Services.ProtocolActivation.Register(); Services.ProtocolActivation.OpenDefaultApps(); }; connection.Children.Add(defaultApps);
             connection.Children.Add(new HyperlinkButton { Content = "Приложение OAuth Shikimori ↗", NavigateUri = new("https://shikimori.io/oauth/applications") });
             panel.Children.Add(SidebarSection("Подключение", connection, false));
+            panel.Children.Add(Anime365Settings());
+            var logging = new ToggleSwitch { Header = "Сетевой журнал в памяти", IsOn = settings.NetworkLogsEnabled };
+            panel.Children.Add(JournalPanel(logging));
+            panel.Children.Add(TransferPanel(settings, data =>
+            {
+                if (data.Appearance is { } a)
+                {
+                    var id = a.Theme switch { "Dark" => "midnight", "Light" => "paper", "System" => "auto.otaku", _ => a.Theme };
+                    theme.SelectedItem = theme.Items.Cast<ComboBoxItem>().First(x => Equals(x.Tag, id));
+                    foreach (var card in themeCards.Children.OfType<Button>()) card.BorderBrush = Resource<Microsoft.UI.Xaml.Media.Brush>(Equals(card.Tag, id) ? "AccentBrush" : "LineBrush");
+                    foreach (var item in autoThemes.Children.OfType<Button>()) item.Background = Resource<Microsoft.UI.Xaml.Media.Brush>(Equals(item.Tag, id) ? "AccentBrush" : "SurfaceBrush");
+                    light.SelectedItem = AppPalette.All.First(x => x.Id == a.Light);
+                    dark.SelectedItem = AppPalette.All.First(x => x.Id == a.Dark);
+                    romaji.IsOn = a.Romaji;
+                }
+                if (data.Playback is { } p)
+                {
+                    gaps.IsOn = p.KeepEpisodeGaps; autoNext.IsOn = p.AutoNext; autoSkip.IsOn = p.AutoSkip; preferredQuality.SelectedItem = p.Quality;
+                    sync.SelectedItem = sync.Items.Cast<ComboBoxItem>().First(x => Equals(x.Tag, p.Sync));
+                }
+                if (data.Captions is { } c)
+                {
+                    subtitleLanguage.SelectedItem = c.Language; studioStyle.IsOn = c.Studio; subtitleFont.Text = c.Font;
+                    subtitleSize.Value = c.Size; subtitlePosition.Value = c.Position;
+                    if (c.Style is { } style) subtitleStyle.Load(style);
+                }
+            }));
             var clearCache = new Button { Content = "Очистить кэш данных" };
             clearCache.Click += async (_, _) => await RunAsync(async () => { await _services.Cache.ClearAsync(); clearCache.Content = "Кэш очищен ✓"; });
             panel.Children.Add(clearCache);
+            panel.Children.Add(HelpPanel());
             var error = new TextBlock { TextWrapping = TextWrapping.Wrap, Foreground = Resource<Microsoft.UI.Xaml.Media.Brush>("AccentBrush") };
             panel.Children.Add(error);
             var dialog = new ContentDialog
@@ -119,6 +169,12 @@ public sealed partial class MainWindow
                     var changedAccount = shikiHost != settings.ShikimoriHost || id != settings.ClientId;
                     var updated = settings with { ShikimoriHost = shikiHost, KodikHost = kodikHost, ClientId = id,
                         Theme = SelectedTag(theme) ?? "Dark", AutoNext = autoNext.IsOn, RedirectUri = (string)redirect.SelectedItem, UserAgent = agent.Text.Trim() };
+                    updated.LightTheme = ((AppPalette)light.SelectedItem).Id;
+                    updated.DarkTheme = ((AppPalette)dark.SelectedItem).Id;
+                    updated.KeepEpisodeGaps = gaps.IsOn;
+                    updated.ProgressSync = SelectedTag(sync) ?? "manual";
+                    updated.NetworkLogsEnabled = logging.IsOn;
+                    updated.PreferRomaji = romaji.IsOn;
                     updated.AutoSkipChapters = autoSkip.IsOn; updated.PreferredQuality = (string)preferredQuality.SelectedItem;
                     updated.SubtitleLanguage = (string)subtitleLanguage.SelectedItem; updated.SubtitleStudioStyle = studioStyle.IsOn;
                     updated.SubtitleFont = subtitleFont.Text.Trim(); updated.SubtitleSize = subtitleSize.Value;
@@ -132,6 +188,10 @@ public sealed partial class MainWindow
                     if (changedAccount) { _services.Auth.SignOut(); _services.User = null; await _services.Cache.ClearAsync(); }
                     settings.ShikimoriHost = updated.ShikimoriHost; settings.KodikHost = updated.KodikHost;
                     settings.ClientId = updated.ClientId; settings.Theme = updated.Theme; settings.AutoNext = updated.AutoNext;
+                    settings.LightTheme = updated.LightTheme; settings.DarkTheme = updated.DarkTheme;
+                    settings.KeepEpisodeGaps = updated.KeepEpisodeGaps;
+                    settings.ProgressSync = updated.ProgressSync; settings.PreferRomaji = updated.PreferRomaji;
+                    settings.NetworkLogsEnabled = updated.NetworkLogsEnabled;
                     settings.RedirectUri = updated.RedirectUri; settings.UserAgent = updated.UserAgent;
                     settings.AutoSkipChapters = updated.AutoSkipChapters; settings.PreferredQuality = updated.PreferredQuality;
                     settings.SubtitleLanguage = updated.SubtitleLanguage; settings.SubtitleStudioStyle = updated.SubtitleStudioStyle;
@@ -190,12 +250,127 @@ public sealed partial class MainWindow
                 await _services.Auth.ListenAndLoginAsync(attempt, OpenBrowser, _loginCts.Token);
                 await CurrentUserAsync();
                 Notice.IsOpen = false;
-                await LoadSectionAsync();
+                await ResumeAfterLoginAsync();
             }
             finally { _loginCts.Dispose(); _loginCts = null; Notice.ActionButton = null; if (Notice.Severity == InfoBarSeverity.Informational) Notice.IsOpen = false; }
         });
     }
+
+    private static UIElement HelpPanel()
+    {
+        var version = typeof(MainWindow).Assembly.GetName().Version!;
+        var label = $"WinShikiPlayer {version.ToString(version.Revision == 0 ? 3 : 4)}";
+        var panel = new StackPanel { Spacing = 8 };
+        panel.Children.Add(new TextBlock { Text = label, FontSize = 18 });
+        var actions = new Controls.FlowPanel { Spacing = 8 };
+        var report = new Button { Content = "Сообщить об ошибке" };
+        var copy = new Button { Content = "Скопировать версию" };
+        var status = new TextBlock { TextWrapping = TextWrapping.Wrap };
+        report.Click += async (_, _) =>
+        {
+            try
+            {
+                var opened = await Windows.System.Launcher.LaunchUriAsync(new Uri("https://github.com/korenskoy/WinShikiPlayer/issues"));
+                status.Text = opened ? "" : "Не удалось открыть GitHub Issues.";
+            }
+            catch { status.Text = "Не удалось открыть GitHub Issues."; }
+        };
+        copy.Click += (_, _) =>
+        {
+            try
+            {
+                var data = new DataPackage();
+                data.SetText(label);
+                Clipboard.SetContent(data);
+                status.Text = "Версия скопирована.";
+            }
+            catch { status.Text = "Буфер обмена недоступен. Попробуйте ещё раз."; }
+        };
+        actions.Children.Add(report);
+        actions.Children.Add(copy);
+        panel.Children.Add(actions);
+        panel.Children.Add(status);
+        return panel;
+    }
+
+    private UIElement JournalPanel(ToggleSwitch logging)
+    {
+        var panel = new StackPanel { Spacing = 10 };
+        var rows = new TextBox { IsReadOnly = true, AcceptsReturn = true, MaxHeight = 210, Text = NetworkJournalHandler.Snapshot(), PlaceholderText = "Нет записей" };
+        var refresh = new Button { Content = "Обновить" };
+        var clear = new Button { Content = "Очистить журнал" };
+        refresh.Click += (_, _) => rows.Text = NetworkJournalHandler.Snapshot();
+        clear.Click += (_, _) => { NetworkJournalHandler.Clear(); rows.Text = ""; };
+        panel.Children.Add(SettingsToggleRow(logging));
+        panel.Children.Add(new TextBlock { Text = "После сохранения доступны последние 100 запросов без адресов, заголовков и содержимого.", TextWrapping = TextWrapping.Wrap });
+        panel.Children.Add(rows); panel.Children.Add(refresh); panel.Children.Add(clear);
+        return SidebarSection("Сетевой журнал", panel, false);
+    }
+
+    private UIElement TransferPanel(AppSettings settings, Action<PortableSettings> apply)
+    {
+        var panel = new StackPanel { Spacing = 8 };
+        var appearance = new CheckBox { Content = "Оформление и названия", IsChecked = true };
+        var playback = new CheckBox { Content = "Автопереход, пропуск, качество и синхронизация", IsChecked = true };
+        var captions = new CheckBox { Content = "Субтитры и их оформление", IsChecked = true };
+        var export = new Button { Content = "Экспорт сохранённых настроек…" };
+        var import = new Button { Content = "Открыть файл для импорта…" };
+        var preview = new TextBlock { TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true };
+        var accept = new Button { Content = "Применить к форме", Visibility = Visibility.Collapsed };
+        PortableSettings? pending = null;
+        var handle = WinRT.Interop.WindowNative.GetWindowHandle(this);
+        export.Click += async (_, _) =>
+        {
+            accept.Visibility = Visibility.Collapsed;
+            try
+            {
+                var json = PortableSettings.Create(settings, appearance.IsChecked == true, playback.IsChecked == true, captions.IsChecked == true).Export();
+                var picker = new Windows.Storage.Pickers.FileSavePicker { SuggestedFileName = "WinShikiPlayer" };
+                picker.FileTypeChoices.Add("JSON", new List<string> { ".json" });
+                WinRT.Interop.InitializeWithWindow.Initialize(picker, handle);
+                var file = await picker.PickSaveFileAsync();
+                if (file is null) return;
+                await Windows.Storage.FileIO.WriteTextAsync(file, json);
+                preview.Text = "Настройки экспортированы.";
+            }
+            catch { preview.Text = "Не удалось экспортировать настройки. Выберите хотя бы один раздел и проверьте доступ к файлу."; }
+        };
+        import.Click += async (_, _) =>
+        {
+            accept.Visibility = Visibility.Collapsed;
+            preview.Text = "";
+            try
+            {
+                var picker = new Windows.Storage.Pickers.FileOpenPicker();
+                picker.FileTypeFilter.Add(".json");
+                WinRT.Interop.InitializeWithWindow.Initialize(picker, handle);
+                var file = await picker.PickSingleFileAsync();
+                if (file is null) return;
+                if ((await file.GetBasicPropertiesAsync()).Size > 65536) throw new InvalidDataException();
+                pending = PortableSettings.Parse(await Windows.Storage.FileIO.ReadTextAsync(file));
+                var lines = new List<string> { "Будут заменены следующие настройки" };
+                static string Yes(bool value) => value ? "да" : "нет";
+                if (pending.Appearance is { } a) lines.Add($"Тема {a.Theme} ({a.Light} / {a.Dark}), ромадзи — {Yes(a.Romaji)}");
+                if (pending.Playback is { } p) lines.Add($"Качество {p.Quality}, автопереход — {Yes(p.AutoNext)}, пропуск — {Yes(p.AutoSkip)}, синхронизация — {p.Sync}, учёт пропусков — {Yes(p.KeepEpisodeGaps)}");
+                if (pending.Captions is { } c) lines.Add($"Субтитры {c.Language}, ASS — {Yes(c.Studio)}, {c.Font} {c.Size}, позиция {c.Position}");
+                if (pending.Captions?.Style is { } style)
+                {
+                    lines.Add($"Насыщенность {style.FontWeight}, текст {style.TextColor}, обводка {style.OutlineColor} шириной {style.OutlineWidth}, тень — {Yes(style.ShadowEnabled)}");
+                    lines.Add($"Фон {style.BackgroundStyle}, непрозрачность {style.BackgroundOpacity:P0}, максимум строк — {style.MaxLines}");
+                }
+                preview.Text = string.Join(Environment.NewLine, lines);
+                accept.Visibility = Visibility.Visible;
+            }
+            catch { preview.Text = "Не удалось прочитать файл настроек. Проверьте формат, версию и размер (до 64 КБ)."; }
+        };
+        accept.Click += (_, _) =>
+        {
+            if (pending is null) return;
+            apply(pending);
+            accept.Visibility = Visibility.Collapsed;
+            preview.Text = "Проверьте параметры и нажмите «Сохранить» или «Отмена».";
+        };
+        foreach (var element in new UIElement[] { appearance, playback, captions, export, import, preview, accept }) panel.Children.Add(element);
+        return SidebarSection("Перенос настроек", panel, false);
+    }
 }
-
-
-

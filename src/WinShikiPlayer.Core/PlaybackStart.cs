@@ -55,5 +55,5 @@ public sealed record PlaybackStart(int Episode, int Season = 1, double PositionS
     }
 
     private static bool IsComplete(WatchEntry saved) => double.IsFinite(saved.DurationSeconds) && saved.DurationSeconds > 0 &&
-        saved.PositionSeconds / saved.DurationSeconds >= 0.9;
+        saved.PositionSeconds / saved.DurationSeconds >= VideoSelection.WatchedThreshold;
 }

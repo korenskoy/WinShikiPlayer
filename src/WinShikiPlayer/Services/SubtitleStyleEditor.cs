@@ -22,6 +22,18 @@ internal sealed class SubtitleStyleEditor
         _maxLines = new() { Header = "Максимум строк", Value = settings.SubtitleMaxLines, Minimum = 1, Maximum = 10 };
         foreach (var control in new Microsoft.UI.Xaml.UIElement[] { _weight, _text, _outline, _width, _shadow, _background, _opacity, _maxLines }) Panel.Children.Add(control);
     }
+    public void Load(CaptionStyle style)
+    {
+        _weight.SelectedItem = style.FontWeight;
+        _text.Text = style.TextColor;
+        _outline.Text = style.OutlineColor;
+        _width.Value = style.OutlineWidth;
+        _shadow.IsOn = style.ShadowEnabled;
+        _background.SelectedItem = style.BackgroundStyle;
+        _opacity.Value = style.BackgroundOpacity;
+        _maxLines.Value = style.MaxLines;
+    }
+
     public void ReadInto(AppSettings settings)
     {
         _ = SubtitleParser.AssColor(_text.Text); _ = SubtitleParser.AssColor(_outline.Text);

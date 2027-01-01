@@ -45,7 +45,17 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Next-episode prefetch deduplicates, isolates studios and cancels", PlayerPrefetch),
     ("Stream recovery retries twice then exhausts qualities without loops", PlayerRecovery),
     ("Episode positions survive round trips, seasons, completion and restart", EpisodePositions),
-    ("Kodik resolver retries transient reads and caches each exact episode", ResolverCache)
+    ("Kodik resolver retries transient reads and caches each exact episode", ResolverCache),
+    ("Saved REST genres migrate once without reinterpreting colliding IDs", PortRegressions.Genres),
+    ("Directory categories and public work links use the configured host", PortRegressions.DirectorySearch),
+    ("Anime365 subscription checks preserve credentials across failures and cancellation", PortRegressions.Subscription),
+    ("Anime365 MP4 downloads validate before replacing the destination", PortRegressions.Download),
+    ("Shikicinema filters invalid rows and keeps separate hosts", PortRegressions.Archive),
+    ("Portable settings round-trip caption style and reject invalid or private settings", PortRegressions.Settings),
+    ("Legacy history, stale writes and network journal privacy", PortRegressions.HistoryAndJournal),
+    ("Playback boundaries, sync modes and source-aware translation selection", PortRegressions.Playback),
+    ("Episode topics and ambiguous franchise branches", PortRegressions.DetailExtras),
+    ("Pending episodes reconcile only confirmed progress and rate changes", PortRegressions.PendingProgress)
 };
 if (args.Contains("--live")) tests = [.. tests, ("Live Shikimori catalog and Kodik resolution", LiveServices)];
 var failures = 0;
@@ -63,7 +73,7 @@ static Task DiscoveryQueries()
     var filters = new CatalogFilters { Genres = [12, 4], Studios = [3], Statuses = ["released"], MyList = ["watching"], Order = "ranked" };
     Assert(!new CatalogFilters { Search = " " }.HasSearchCriteria && filters.HasSearchCriteria, "Empty vs filter-only search");
     var lookup = filters.BrowseQuery("search", 2);
-    Assert(lookup["genre"] == "12,4" && !lookup.ContainsKey("genre_v2") && lookup["studio"] == "3", "Incorrect REST ids");
+    Assert(lookup["genre_v2"] == "12,4" && !lookup.ContainsKey("genre") && lookup["studio"] == "3", "Incorrect GraphQL genre IDs in REST query");
     Assert(!lookup.ContainsKey("mylist") && !lookup.ContainsKey("order") && lookup["page"] == "2" && lookup["limit"] == "50", "Search must preserve server ordering and page size");
     var releases = filters.BrowseQuery("releases", 1);
     Assert(releases["status"] == "ongoing" && releases["order"] == "ranked" && releases["mylist"] == "watching", "Releases lost pinned filters");

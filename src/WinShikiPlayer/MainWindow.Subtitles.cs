@@ -99,7 +99,7 @@ public sealed partial class MainWindow
             {
                 var bytes = await _services.Subtitles.DownloadAsync(_services.Settings.SubtitleStudioStyle ? candidate.AssUri : candidate.VttUri, ct);
                 ct.ThrowIfCancellationRequested();
-                if (!_services.Settings.SubtitleStudioStyle) bytes = Encoding.UTF8.GetBytes(SubtitleParser.ToAss(SubtitleParser.ParseVtt(Encoding.UTF8.GetString(bytes)), _services.Settings));
+                if (candidate.AssUri == candidate.VttUri ? Encoding.UTF8.GetString(bytes).TrimStart('\uFEFF').StartsWith("WEBVTT") : !_services.Settings.SubtitleStudioStyle) bytes = Encoding.UTF8.GetBytes(SubtitleParser.ToAss(SubtitleParser.ParseVtt(Encoding.UTF8.GetString(bytes)), _services.Settings));
                 await LoadSubtitleBytesAsync(bytes, candidate.Id, ct);
                 SubtitleStatus.Text = "Субтитры загружены"; SubtitleOffsetBar.Visibility = Visibility.Visible;
                 RenderSubtitleChoices();

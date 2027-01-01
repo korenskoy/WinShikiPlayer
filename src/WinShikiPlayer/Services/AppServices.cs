@@ -34,7 +34,7 @@ public sealed class AppServices
     private readonly bool _skipLocalConfiguration;
     public ISecretStore Secrets { get; private set; }
     // Redirects are handled as errors: never forward bearer tokens, client secrets or Kodik tokens to another host.
-    public HttpClient Http { get; } = new(new HttpClientHandler { AllowAutoRedirect = false, AutomaticDecompression = DecompressionMethods.All })
+    public HttpClient Http { get; } = new(new NetworkJournalHandler(new HttpClientHandler { AllowAutoRedirect = false, AutomaticDecompression = DecompressionMethods.All }))
         { Timeout = TimeSpan.FromSeconds(30), MaxResponseContentBufferSize = 16 * 1024 * 1024 };
     public AppSettings Settings { get; private set; } = new();
     public AuthService Auth { get; private set; } = null!;
@@ -42,6 +42,19 @@ public sealed class AppServices
     public KodikClient Kodik { get; private set; } = null!;
     public KodikResolver Resolver { get; private set; } = null!;
     public Anime365Client Subtitles { get; private set; } = null!;
+    public Anime365VideoClient Anime365 { get; private set; } = null!;
+    public ShikicinemaClient Shikicinema { get; private set; } = null!;
+    private readonly HttpClient _videoHttp = new(new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false })
+        { Timeout = TimeSpan.FromSeconds(20), MaxResponseContentBufferSize = 2 * 1024 * 1024 };
+
+    private static async Task ValidateMediaAsync(string path, CancellationToken ct)
+    {
+        var file = await Windows.Storage.StorageFile.GetFileFromPathAsync(path).AsTask(ct);
+        var clip = await Windows.Media.Editing.MediaClip.CreateFromFileAsync(file).AsTask(ct);
+        var video = clip.GetVideoEncodingProperties();
+        if (clip.OriginalDuration <= TimeSpan.Zero || clip.EmbeddedAudioTracks.Count == 0 || video.Width == 0 || video.Height == 0)
+            throw new InvalidDataException();
+    }
     public WatchHistory History { get; }
     public EpisodeProgressStore Progress { get; }
     public RepositoryCache Cache { get; }
@@ -93,6 +106,8 @@ public sealed class AppServices
         Shikimori = new(Http, Settings, Auth);
         Kodik = new(Http, Settings, Secrets);
         Resolver = new(Http);
+        Anime365 = new(_videoHttp, Secrets, ValidateMediaAsync);
+        Shikicinema = new(_videoHttp);
         Subtitles = new(new HttpClient(new HttpClientHandler { AllowAutoRedirect = true, AutomaticDecompression = DecompressionMethods.All })
             { Timeout = TimeSpan.FromSeconds(20), MaxResponseContentBufferSize = 8 * 1024 * 1024 }, Store);
     }

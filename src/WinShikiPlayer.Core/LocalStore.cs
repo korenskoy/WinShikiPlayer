@@ -68,6 +68,7 @@ public sealed class WatchHistory(LocalStore store)
         try
         {
             var items = await LoadAsync();
+            if (items.Any(x => x.Anime.Id == entry.Anime.Id && x.UpdatedAt > entry.UpdatedAt)) return;
             items.RemoveAll(x => x.Anime.Id == entry.Anime.Id);
             items.Insert(0, entry);
             await store.WriteAsync("history", items.Take(300).ToList());

@@ -8,7 +8,7 @@
     <ApplicationIcon>Assets/App.ico</ApplicationIcon>
     <AssemblyTitle>WinShikiPlayer</AssemblyTitle>
     <Product>WinShikiPlayer</Product>
-    <Version>0.2.0</Version>
+    <Version>0.3.0</Version>
     <Description>WinShikiPlayer — клиент Shikimori для Windows</Description>
     <Platforms>x64;ARM64</Platforms>
     <Platform Condition="'$(Platform)' == ''">x64</Platform>

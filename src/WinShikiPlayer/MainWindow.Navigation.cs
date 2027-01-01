@@ -9,6 +9,26 @@ namespace WinShikiPlayer;
 
 public sealed partial class MainWindow
 {
+    private CatalogFilters? _temporaryCatalog;
+    private void ClearTemporaryCatalog()
+    {
+        if (_temporaryCatalog is null) return;
+        _temporaryCatalog = null;
+        _filtersScope = null;
+    }
+
+    private async Task OpenFilteredCatalogAsync(string key, int id)
+    {
+        _temporaryCatalog = key == "studio" ? new() { Studios = [id] } : new() { Genres = [id] };
+        _filtersScope = null;
+        _section = "catalog";
+        _query = null;
+        await LoadSectionAsync();
+    }
+
+    private Task ResumeAfterLoginAsync() => DetailView.Visibility == Visibility.Visible && _detail is { } anime
+        ? ShowDetailAsync(anime) : LoadSectionAsync();
+
     private readonly NavigationHistory _navigation = new();
     private bool _restoringNavigation;
     private NavigationEntry? _browseEntry;
@@ -65,9 +85,14 @@ public sealed partial class MainWindow
         _restoringNavigation = true;
         try
         {
+            if (!ReferenceEquals(entry, _browseEntry)) ClearTemporaryCatalog();
             _section = entry.Section; _query = entry.Search;
+            if (_section == "search" && entry.EntityId is null && entry.AnimeId is null)
+                SearchType.SelectedItem = SearchType.Items.Cast<ComboBoxItem>().FirstOrDefault(x => Equals(x.Tag, entry.Entity ?? "animes")) ?? SearchType.Items[0];
             // Equal routes may point at different visits with different filters and pages.
             if (ReferenceEquals(entry, _browseEntry)) await RestoreBrowseAsync();
+            else if (entry.EntityId is { } id && entry.Entity == "profile") await ShowProfileAsync(id);
+            else if (entry.EntityId is { } entityId && entry.Entity is { } type) await ShowEntityAsync(type, entityId);
             else if (entry.AnimeId is { } animeId) await ShowDetailAsync(new Anime { Id = animeId });
             else if (entry.TopicId is { } topicId) await ShowTopicAsync(topicId);
             else if (entry.Section == "profile" && _services.Auth.IsSignedIn) await ShowProfileAsync();
@@ -91,8 +116,8 @@ public sealed partial class MainWindow
             case VirtualKey.Space:
                 if (!CanUseTimeline) return;
                 if (session.PlaybackState == Windows.Media.Playback.MediaPlaybackState.Playing) player.Pause(); else player.Play(); break;
-            case VirtualKey.Left: SeekDelta(-10); break;
-            case VirtualKey.Right: SeekDelta(10); break;
+            case VirtualKey.Left: SeekDelta(sender.Modifiers == VirtualKeyModifiers.Shift ? -80 : -10); break;
+            case VirtualKey.Right: SeekDelta(sender.Modifiers == VirtualKeyModifiers.Shift ? 80 : 10); break;
             case VirtualKey.Up: player.Volume = Math.Min(1, player.Volume + 0.05); break;
             case VirtualKey.Down: player.Volume = Math.Max(0, player.Volume - 0.05); break;
             case VirtualKey.M: player.IsMuted = !player.IsMuted; break;
@@ -107,6 +132,7 @@ public sealed partial class MainWindow
     private void SetFullscreen(bool value)
     {
         if (_playerWindow is null) return;
+        if (_compact) Compact_Click(this, new());
         _playerWindow.AppWindow.SetPresenter(value ? AppWindowPresenterKind.FullScreen : AppWindowPresenterKind.Default);
         FullscreenIcon.Glyph = value ? "\uE73F" : "\uE740";
         SyncPlayerPin(_mediaPlayer?.PlaybackSession.PlaybackState == Windows.Media.Playback.MediaPlaybackState.Playing);

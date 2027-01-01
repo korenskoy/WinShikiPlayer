@@ -19,7 +19,7 @@ public sealed class NavigationHistory
     public void Push(NavigationEntry entry)
     {
         if (entry == Current) return;
-        if (entry is { Section: "search", AnimeId: null } && Current is { Section: "search", AnimeId: null })
+        if (entry is { Section: "search", AnimeId: null, EntityId: null } && Current is { Section: "search", AnimeId: null, EntityId: null })
         {
             _entries[_index] = entry;
             if (CanGoForward) _entries.RemoveRange(_index + 1, _entries.Count - _index - 1);

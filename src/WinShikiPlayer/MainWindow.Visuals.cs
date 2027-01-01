@@ -47,7 +47,11 @@ public sealed partial class MainWindow
     private void ApplyDesignTheme()
     {
         var system = _systemAppearance.GetColorValue(UIColorType.Background);
-        var palette = AppPalette.Resolve(_services.Settings.Theme, system.R + system.G + system.B < 384);
+        var dark = system.R + system.G + system.B < 384;
+        var settings = _services.Settings;
+        Anime.PreferRomaji = settings.PreferRomaji;
+        NetworkJournalHandler.Enabled = settings.NetworkLogsEnabled;
+        var palette = AppPalette.Resolve(settings.Theme == "auto.custom" ? (dark ? settings.DarkTheme : settings.LightTheme) : settings.Theme, dark);
         Root.RequestedTheme = palette.Dark ? ElementTheme.Dark : ElementTheme.Light;
         static Windows.UI.Color Color(uint rgb, byte alpha = 255) => Windows.UI.Color.FromArgb(alpha, (byte)(rgb >> 16), (byte)(rgb >> 8), (byte)rgb);
         void Brush(string name, uint rgb, byte alpha = 255) => Resource<SolidColorBrush>(name).Color = Color(rgb, alpha);
@@ -76,7 +80,7 @@ public sealed partial class MainWindow
         AppWindow.TitleBar.BackgroundColor = Color(palette.Card); AppWindow.TitleBar.InactiveBackgroundColor = Color(palette.Card);
         RefreshCatalogTools();
     }
-    private void SystemAppearance_Changed(UISettings sender, object args) => DispatcherQueue.TryEnqueue(() => { if (_ready && _services.Settings.Theme is "System" or "auto.otaku" or "auto.plum") ApplyTheme(); });
+    private void SystemAppearance_Changed(UISettings sender, object args) => DispatcherQueue.TryEnqueue(() => { if (_ready && _services.Settings.Theme is "System" or "auto.otaku" or "auto.plum" or "auto.custom") ApplyTheme(); });
     private void UpdateNavigationStyle(bool detail = false)
     {
         foreach (var button in Nav.Children.OfType<Button>())
@@ -98,7 +102,7 @@ public sealed partial class MainWindow
             if (kicker is not null) section.Children.Add(new TextBlock { Text = kicker, Style = Resource<Style>("SectionLabel"), Foreground = Resource<Brush>("AccentBrush") });
             section.Children.Add(Heading(day.Key.ToString("dddd, d MMMM", System.Globalization.CultureInfo.GetCultureInfo("ru-RU"))));
             var dayCards = new System.Collections.ObjectModel.ObservableCollection<AnimeCard>(day.Select(x =>
-                new AnimeCard(x.Anime, _services.Settings.ShikimoriHost, $"{x.NextEpisodeAt!.Value.ToLocalTime():HH:mm}", $"ЭП. {x.NextEpisode}")
+                new AnimeCard(x.Anime, _services.Settings.ShikimoriHost, CalendarNote(x.NextEpisodeAt!.Value), $"ЭП. {x.NextEpisode}")
                     { ListStatus = _listStatuses.GetValueOrDefault(x.Anime.Id) }));
             _calendarDays.Add(dayCards);
             cards.AddRange(dayCards);

@@ -54,7 +54,18 @@ public sealed partial class ShikimoriClient(HttpClient http, AppSettings setting
     public Task<List<Anime>> CatalogAsync(Dictionary<string, string?> query, CancellationToken ct = default) =>
         SendAsync<List<Anime>>("api/animes?" + Query(query), ct: ct);
     public Task<Anime> AnimeAsync(int id, CancellationToken ct = default) => SendAsync<Anime>($"api/animes/{id}", ct: ct);
-    public Task<List<NamedItem>> GenresAsync(CancellationToken ct = default) => SendAsync<List<NamedItem>>("api/genres", ct: ct);
+    public Task<List<NamedItem>> LegacyGenresAsync(CancellationToken ct = default) =>
+        SendAsync<List<NamedItem>>("api/genres", ct: ct);
+
+    private sealed record GenreResponse(GenreData? Data);
+    private sealed record GenreData(List<NamedItem>? Genres);
+
+    public async Task<List<NamedItem>> GenresAsync(CancellationToken ct = default)
+    {
+        var result = await SendAsync<GenreResponse>("api/graphql", HttpMethod.Post,
+            new { query = "{genres(entryType: Anime){id name russian kind}}" }, ct);
+        return result.Data?.Genres ?? throw new InvalidOperationException("Не удалось загрузить жанры.");
+    }
     public Task<List<CalendarEntry>> CalendarAsync(CancellationToken ct = default) => SendAsync<List<CalendarEntry>>("api/calendar", ct: ct);
     public Task<List<LibraryEntry>> LibraryAsync(int userId, string? status, int page, CancellationToken ct = default) =>
         SendAsync<List<LibraryEntry>>($"api/users/{userId}/anime_rates?" + Query(new()

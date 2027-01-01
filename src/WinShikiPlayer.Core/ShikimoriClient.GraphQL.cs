@@ -19,14 +19,20 @@ public sealed partial class ShikimoriClient
         }
         return result;
     }
+    private long _posterResumeTicks;
     public async Task<List<Anime>> EnrichPostersAsync(List<Anime> animes, CancellationToken ct = default)
     {
         var missing = animes.Where(x => string.IsNullOrEmpty(x.Image?.Original) || x.Image.Original.Contains("missing_") || x.Image.Original.Contains("/system/animes/")).Select(x => x.Id).ToList();
-        if (missing.Count == 0) return animes;
+        if (missing.Count == 0 || _clock.GetUtcNow().UtcTicks < Interlocked.Read(ref _posterResumeTicks)) return animes;
         try
         {
             var hydrated = (await HydrateAsync(missing, ct)).ToDictionary(x => x.Id);
             return animes.Select(x => hydrated.TryGetValue(x.Id, out var match) ? x with { Image = match.Image } : x).ToList();
+        }
+        catch (ApiException ex) when (ex.Status == System.Net.HttpStatusCode.TooManyRequests)
+        {
+            Interlocked.Exchange(ref _posterResumeTicks, _clock.GetUtcNow().AddSeconds(30).UtcTicks);
+            return animes;
         }
         catch (Exception ex) when (ex is System.Net.Http.HttpRequestException or ApiException or InvalidOperationException) { return animes; }
     }

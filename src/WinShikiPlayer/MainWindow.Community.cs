@@ -12,25 +12,26 @@ public sealed partial class MainWindow
     private void AddSocialTabs()
     {
         FeatureToolbar.Children.Clear();
-        foreach (var (key, title) in new[] { ("friends", "Друзья"), ("discussions", "Обсуждения"), ("reviews", "Обзоры") })
+        foreach (var (key, title) in new[] { ("friends", "Друзья"), ("discussions", "Обсуждения"), ("reviews", "Обзоры"), ("news", "Новости"), ("articles", "Статьи") })
         {
             var selected = key == _socialTab;
-            var button = new Button { Content = title, Width = 200, CornerRadius = new(0), Background = new Microsoft.UI.Xaml.Media.SolidColorBrush(Microsoft.UI.Colors.Transparent), BorderThickness = new(0, 0, 0, selected ? 2 : 0), BorderBrush = Resource<Brush>("AccentBrush"), Foreground = Resource<Brush>(selected ? "TextBrush" : "MutedBrush"), Padding = new(12, 10, 12, 10) };
+            var button = new Button { Content = title, CornerRadius = new(0), Background = new Microsoft.UI.Xaml.Media.SolidColorBrush(Microsoft.UI.Colors.Transparent), BorderThickness = new(0, 0, 0, selected ? 2 : 0), BorderBrush = Resource<Brush>("AccentBrush"), Foreground = Resource<Brush>(selected ? "TextBrush" : "MutedBrush"), Padding = new(12, 10, 12, 10) };
             button.Click += async (_, _) => await RunAsync(async () => { _socialTab = key; await LoadSectionAsync(); });
             FeatureToolbar.Children.Add(button);
         }
     }
 
-    private async Task ShowProfileAsync()
+    private async Task ShowProfileAsync(int? publicId = null)
     {
         _loadCts?.Cancel(); _loadCts = new(); var ct = _loadCts.Token;
-        var user = await CurrentUserAsync(ct);
-        var profileTask = _services.Shikimori.ProfileAsync(user.Id, ct);
-        var favouritesTask = _services.Shikimori.FavouritesAsync(user.Id, ct);
+        var userId = publicId ?? (await CurrentUserAsync(ct)).Id;
+        var profileTask = _services.Shikimori.ProfileAsync(userId, ct);
+        var favouritesTask = _services.Shikimori.FavouritesAsync(userId, ct);
         await Task.WhenAll(profileTask, favouritesTask); ct.ThrowIfCancellationRequested();
         var profile = await profileTask; var favourites = await favouritesTask;
-        await RecordNavigationAsync(new("profile"));
-        BeginFeature("Мой аккаунт");
+        await RecordNavigationAsync(new("profile", Entity: "profile", EntityId: publicId));
+        ct.ThrowIfCancellationRequested();
+        BeginFeature(publicId is null ? "Мой аккаунт" : "Профиль пользователя");
         var header = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 24 };
         if (RemoteUri(profile.Avatar) is { } avatar) header.Children.Add(new Image { Source = new BitmapImage(avatar), Width = 96, Height = 96 });
         var identity = new StackPanel { Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
@@ -49,9 +50,23 @@ public sealed partial class MainWindow
             var card = Surface(contents, 18); card.Width = Math.Clamp((Math.Min(1120, Root.ActualWidth - 72) - 36) / 4, 140, 260); kpis.Children.Add(card);
         }
         FeatureContent.Children.Add(kpis);
-        AddStatChart(FeatureContent, "Мои списки", profile.Stats?.Statuses?.Anime ?? []);
+        AddStatChart(FeatureContent, publicId is null ? "Мои списки" : "Списки", profile.Stats?.Statuses?.Anime ?? [], publicId is null);
         AddStatChart(FeatureContent, "Распределение оценок", scores);
         await AddAnimeSectionAsync(FeatureContent, "Избранное", (favourites.Animes ?? []).Select(x => x.ToAnime()), ct);
+        AddPeople("Избранные персонажи", "characters", favourites.Characters ?? []);
+        AddPeople("Избранные люди", "people", (favourites.People ?? []).Concat(favourites.Seyu ?? [])
+            .Concat(favourites.Producers ?? []).Concat(favourites.Mangakas ?? []));
+        FeatureContent.Children.Add(ServiceLink("Клубы", "clubs"));
+        if (publicId is not null)
+        {
+            if (profile.FriendshipUri(_services.Settings.ShikimoriHost, userId, _services.User?.Id) is { } link)
+                FeatureContent.Children.Add(ActionButton("Управление дружбой на Shikimori", () =>
+                {
+                    OpenBrowser(link);
+                    return Task.CompletedTask;
+                }));
+            return;
+        }
         var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12 };
         var lists = new Button { Content = "Открыть мои списки" };
         lists.Click += async (_, _) => await RunAsync(async () => { _section = "library"; await LoadSectionAsync(); });
@@ -69,7 +84,10 @@ public sealed partial class MainWindow
         await Task.WhenAll(topicTask, commentsTask); ct.ThrowIfCancellationRequested();
         var topic = await topicTask; var comments = await commentsTask;
         await RecordNavigationAsync(new("social", TopicId: id));
+        ct.ThrowIfCancellationRequested();
         BeginFeature(topic.Title);
+        if (topic.User is { } author)
+            FeatureContent.Children.Add(ActionButton(author.Nickname, () => ShowProfileAsync(author.Id)));
         FeatureContent.Children.Add(new TextBlock { Text = topic.Meta, Opacity = 0.6 });
         FeatureContent.Children.Add(FormattedText(topic.Body ?? topic.HtmlBody));
         FeatureContent.Children.Add(Heading($"Комментарии · страница {page}"));
@@ -77,6 +95,8 @@ public sealed partial class MainWindow
         {
             var panel = new StackPanel { Spacing = 10 };
             panel.Children.Add(new TextBlock { Text = $"{comment.User?.Nickname ?? "Shikimori"} · {comment.CreatedAt?.ToLocalTime():g}", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });
+            if (comment.User is { } writer)
+                panel.Children.Add(ActionButton("Профиль", () => ShowProfileAsync(writer.Id)));
             panel.Children.Add(FormattedText(comment.Body ?? comment.HtmlBody));
             FeatureContent.Children.Add(Surface(panel));
         }
@@ -95,7 +115,7 @@ public sealed partial class MainWindow
             {
                 if (string.IsNullOrWhiteSpace(compose.Text)) return;
                 send.IsEnabled = false;
-                try { await _services.Shikimori.CreateCommentAsync(id, compose.Text); await ShowTopicAsync(id); }
+                try { await _services.Shikimori.CreateCommentAsync(id, compose.Text, ct); ct.ThrowIfCancellationRequested(); await ShowTopicAsync(id); }
                 finally { send.IsEnabled = true; }
             });
             FeatureContent.Children.Add(compose); FeatureContent.Children.Add(send);
@@ -112,14 +132,26 @@ public sealed partial class MainWindow
         FeatureContent.Children.Add(back); FeatureContent.Children.Add(Heading(title));
         FeatureView.ChangeView(null, 0, null);
     }
-    private void AddStatChart(StackPanel destination, string title, IEnumerable<StatBucket> buckets)
+    private void AddStatChart(StackPanel destination, string title, IEnumerable<StatBucket> buckets, bool linkLists = false)
     {
         var data = buckets.ToList(); if (data.Count == 0) return;
         destination.Children.Add(Heading(title));
         var panel = new StackPanel { Spacing = 10 };
         foreach (var bucket in data)
         {
-            panel.Children.Add(new TextBlock { Text = $"{StatusLabel(bucket.GroupedId ?? bucket.Name ?? "—")} · {bucket.Count}" });
+            var status = bucket.GroupedId ?? bucket.Name ?? "—";
+            var label = $"{StatusLabel(status)} · {bucket.Count}";
+            if (linkLists && LibraryStatus.Items.Cast<ComboBoxItem>().FirstOrDefault(x => Equals(x.Tag, status)) is { } item)
+                panel.Children.Add(ActionButton(label, async () =>
+                {
+                    if (_section == "library" && !ReferenceEquals(LibraryStatus.SelectedItem, item)) LibraryStatus.SelectedItem = item;
+                    else
+                    {
+                        LibraryStatus.SelectedItem = item;
+                        await OpenSectionAsync("library");
+                    }
+                }));
+            else panel.Children.Add(new TextBlock { Text = label });
             panel.Children.Add(new ProgressBar { Minimum = 0, Maximum = Math.Max(1, data.Max(x => x.Count)), Value = bucket.Count, Height = 7 });
         }
         destination.Children.Add(Surface(panel));

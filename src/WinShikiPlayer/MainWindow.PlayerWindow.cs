@@ -40,9 +40,33 @@ public sealed partial class MainWindow
         };
         PlayerView.Visibility = Visibility.Visible; _playerWindow.Activate(); PlayerView.Focus(FocusState.Programmatic);
     }
+    private bool _compact;
+    private Windows.Graphics.RectInt32 _normalBounds;
+    private void Compact_Click(object sender, RoutedEventArgs args)
+    {
+        PlayerMoreFlyout.Hide();
+        if (_playerWindow is null) return;
+        var window = _playerWindow.AppWindow;
+        if (window.Presenter.Kind == AppWindowPresenterKind.FullScreen) SetFullscreen(false);
+        if (!_compact)
+        {
+            _normalBounds = new(window.Position.X, window.Position.Y, window.Size.Width, window.Size.Height);
+            var area = DisplayArea.GetFromWindowId(window.Id, DisplayAreaFallback.Nearest).WorkArea;
+            var width = Math.Min((int)(480 * PlayerView.XamlRoot.RasterizationScale), area.Width);
+            var height = width * 9 / 16;
+            window.MoveAndResize(new(area.X + area.Width - width, area.Y + area.Height - height, width, height));
+        }
+        else window.MoveAndResize(_normalBounds);
+        _compact = !_compact;
+        PlayerTopBar.Visibility = PlayerBottomBar.Visibility = _compact ? Visibility.Collapsed : Visibility.Visible;
+        RestorePlayer.Visibility = _compact ? Visibility.Visible : Visibility.Collapsed;
+        SyncPlayerPin(_mediaPlayer?.PlaybackSession.PlaybackState == Windows.Media.Playback.MediaPlaybackState.Playing);
+    }
+
     private void ClosePlayerWindow()
     {
         if (_playerWindow is null) return;
+        if (_compact) Compact_Click(this, new());
         _closingPlayerWindow = true;
         var window = _playerWindow; _playerWindow = null;
         if (window.Content is Panel host) host.Children.Remove(PlayerView);
@@ -57,7 +81,7 @@ public sealed partial class MainWindow
     private void SyncPlayerPin(bool playing)
     {
         var enabled = _services.Settings.PlayerAlwaysOnTop;
-        if (_playerWindow?.AppWindow.Presenter is OverlappedPresenter presenter) presenter.IsAlwaysOnTop = enabled && playing;
+        if (_playerWindow?.AppWindow.Presenter is OverlappedPresenter presenter) presenter.IsAlwaysOnTop = _compact || enabled && playing;
         PinPlayerIcon.Glyph = enabled ? "\uE840" : "\uE718";
         PinPlayerButton.Background = new SolidColorBrush(Windows.UI.Color.FromArgb(enabled ? (byte)46 : (byte)15, 255, 255, 255));
         ToolTipService.SetToolTip(PinPlayerButton, enabled ? "Поверх других окон: вкл" : "Поверх других окон: выкл");

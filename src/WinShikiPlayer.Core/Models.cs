@@ -29,7 +29,7 @@ public sealed class FlexibleStringConverter : JsonConverter<string>
 }
 
 public sealed record AnimeImage(string? Original, string? Preview);
-public sealed record NamedItem(int Id, string Name, string? Russian, string? EntryType = null);
+public sealed record NamedItem(int Id, string Name, string? Russian, string? EntryType = null, string? Kind = null);
 public sealed record UserRate(int Id, int Score, string Status, int Episodes);
 public sealed record User(int Id, string Nickname, string? Avatar, string? Url);
 public sealed record Anime
@@ -59,7 +59,8 @@ public sealed record Anime
     [JsonPropertyName("rates_statuses_stats")] public List<CommunityStat> StatusStats { get; init; } = [];
     public List<NamedItem> Genres { get; init; } = [];
     public UserRate? UserRate { get; init; }
-    [JsonIgnore] public string Title => string.IsNullOrWhiteSpace(Russian) ? Name : Russian;
+    public static bool PreferRomaji { get; set; }
+    [JsonIgnore] public string Title => PreferRomaji && !string.IsNullOrWhiteSpace(Name) || string.IsNullOrWhiteSpace(Russian) ? Name : Russian;
     [JsonIgnore] public string Meta => $"{AiredOn?.Split('-')[0] ?? "—"} · {Kind?.ToUpperInvariant() ?? "ANIME"} · {(Episodes > 0 ? Episodes : EpisodesAired)} эп.";
     [JsonIgnore] public int AvailableEpisodes => Status == "anons" ? 0 : Status == "ongoing" ? EpisodesAired : Math.Max(Episodes, EpisodesAired);
     [JsonIgnore] public string PlainDescription => TextFormatting.Plain(Description);
@@ -72,7 +73,7 @@ public sealed record AnimeCard(Anime Anime, string Host, string? Note = null, st
     public bool HasNewEpisodes { get; init; }
     public bool IsRelease { get; init; }
     public string Title => Anime.Title;
-    public string Subtitle => Anime.Name;
+    public string Subtitle => Anime.Title == Anime.Name ? Anime.Russian ?? "" : Anime.Name;
     public string Meta => Note ?? Anime.Meta;
     public string Score => Badge ?? (string.IsNullOrEmpty(Anime.Score) || Anime.Score == "0.0" ? "—" : Anime.Score);
     public Uri? PosterUri => string.IsNullOrWhiteSpace(Anime.Image?.Original) || Anime.Image.Original.Contains("missing_", StringComparison.OrdinalIgnoreCase) ? null : Uri.TryCreate(Anime.Image.Original, UriKind.Absolute, out var uri)
@@ -91,6 +92,9 @@ public sealed record Topic(int Id, string? TopicTitle, string? Body, string? Htm
 
 public sealed record WatchEntry(Anime Anime, int Episode, double PositionSeconds, double DurationSeconds, DateTimeOffset UpdatedAt, int TranslationId = 0, int Season = 1)
 {
+    public string TranslationKey { get; init; } = "";
+    public string Source { get; init; } = "kodik";
+    public string Host { get; init; } = "";
     public string Note => $"Серия {Episode} · {TimeSpan.FromSeconds(PositionSeconds):mm\\:ss}";
 }
 
@@ -113,6 +117,11 @@ public sealed record AppSettings
     public string RedirectUri { get; set; } = "winshikiplayer://oauth";
     public string UserAgent { get; set; } = "WinShikiPlayer";
     public string Theme { get; set; } = "Dark";
+    public string LightTheme { get; set; } = "paper";
+    public string DarkTheme { get; set; } = "midnight";
+    public bool PreferRomaji { get; set; }
+    public bool KeepEpisodeGaps { get; set; }
+    public string ProgressSync { get; set; } = "addWhileWatching";
     public bool AutoNext { get; set; } = true;
     public bool AutoSkipChapters { get; set; }
     public string PreferredQuality { get; set; } = "auto";

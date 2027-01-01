@@ -114,12 +114,19 @@
           <Button x:Name="ReleasesTab" Tag="releases" Click="Navigate_Click" Content="Релизы" Style="{StaticResource NavButton}" CornerRadius="0" BorderThickness="0,0,0,2" />
         </StackPanel>
         <Grid x:Name="SearchControls" Grid.ColumnSpan="2" ColumnSpacing="12" Margin="0,0,0,16" Visibility="Collapsed">
-          <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+          <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
           <TextBox x:Name="SearchBox" Height="42" CornerRadius="10" FontSize="15" Padding="40,9,12,9"
                    PlaceholderText="Найти аниме…" AutomationProperties.Name="Название аниме" TextChanged="Search_Changed"
                    GotFocus="Search_FocusChanged" LostFocus="Search_FocusChanged" PreviewKeyDown="Search_KeyDown" />
           <FontIcon Glyph="&#xE721;" FontSize="16" HorizontalAlignment="Left" Margin="15,0,0,0" IsHitTestVisible="False" Foreground="{StaticResource MutedBrush}"/>
-          <Button x:Name="SearchFilters" Grid.Column="1" Height="42" Click="SearchFilters_Click" Visibility="Collapsed">
+          <ComboBox Grid.Column="1" x:Name="SearchType" SelectedIndex="0" SelectionChanged="SearchType_Changed" Height="42" AutomationProperties.Name="Искать среди">
+            <ComboBoxItem Content="Аниме" Tag="animes"/>
+            <ComboBoxItem Content="Манга" Tag="mangas"/>
+            <ComboBoxItem Content="Ранобэ" Tag="ranobe"/>
+            <ComboBoxItem Content="Персонажи" Tag="characters"/>
+            <ComboBoxItem Content="Люди" Tag="people"/>
+          </ComboBox>
+          <Button x:Name="SearchFilters" Grid.Column="2" Height="42" Click="SearchFilters_Click" Visibility="Collapsed">
             <StackPanel Orientation="Horizontal" Spacing="8"><FontIcon Glyph="&#xE71C;" FontSize="15"/><TextBlock x:Name="SearchFilterLabel" Text="Фильтры"/></StackPanel>
           </Button>
         </Grid>
@@ -153,6 +160,7 @@
                         <ComboBoxItem Content="По дате выхода" Tag="aired_on" />
                         <ComboBoxItem Content="По названию" Tag="name" />
                         <ComboBoxItem Content="По моей оценке" Tag="rate_score" />
+                        <ComboBoxItem Content="По прогрессу" Tag="rate_progress" />
                         <ComboBoxItem Content="По обновлению списка" Tag="rate_updated" />
                         <ComboBoxItem Content="По числу серий" Tag="episodes" />
                         <ComboBoxItem Content="По типу" Tag="kind" />
@@ -238,7 +246,7 @@
               <TextBlock Text="Популярное сейчас" FontSize="21" FontWeight="Bold" />
               <Button Content="Расписание" Tag="calendar" Click="Navigate_Click" HorizontalAlignment="Right" Style="{StaticResource NavButton}"/>
             </Grid>
-            <StackPanel x:Name="FeatureToolbar" Orientation="Horizontal" Spacing="8" />
+            <ui:FlowPanel x:Name="FeatureToolbar" Spacing="8" />
             <ProgressRing x:Name="Loading" Width="24" Height="24" IsActive="False" Visibility="Collapsed" HorizontalAlignment="Left" Foreground="{StaticResource AccentBrush}" />
             <StackPanel x:Name="EmptyState" Visibility="Collapsed" Spacing="12" Padding="0,40" MaxWidth="560" HorizontalAlignment="Left">
               <FontIcon Glyph="" FontSize="32" Foreground="{StaticResource MutedBrush}" HorizontalAlignment="Left" />
@@ -287,6 +295,8 @@
       <Grid x:Name="PlayerView" Visibility="Collapsed" Background="Black" RequestedTheme="Dark" KeyboardAcceleratorPlacementMode="Hidden" PointerMoved="Player_PointerMoved" SizeChanged="Player_SizeChanged">
         <Grid.KeyboardAccelerators>
       <KeyboardAccelerator Key="Space" Invoked="PlayerShortcut_Invoked" />
+      <KeyboardAccelerator Key="Left" Modifiers="Shift" Invoked="PlayerShortcut_Invoked" />
+      <KeyboardAccelerator Key="Right" Modifiers="Shift" Invoked="PlayerShortcut_Invoked" />
       <KeyboardAccelerator Key="Left" Invoked="PlayerShortcut_Invoked" />
       <KeyboardAccelerator Key="Right" Invoked="PlayerShortcut_Invoked" />
       <KeyboardAccelerator Key="Up" Invoked="PlayerShortcut_Invoked" />
@@ -314,6 +324,7 @@
           <Border Height="120" VerticalAlignment="Top" IsHitTestVisible="False">
             <Border.Background><LinearGradientBrush StartPoint="0,0" EndPoint="0,1"><GradientStop Color="#A6000000" Offset="0" /><GradientStop Color="#00000000" Offset="1" /></LinearGradientBrush></Border.Background>
           </Border>
+          <Button x:Name="RestorePlayer" Visibility="Collapsed" Content="Развернуть" Click="Compact_Click" VerticalAlignment="Top" Margin="12,34,0,0" />
           <Grid x:Name="PlayerTopBar" VerticalAlignment="Top" Margin="12,16,28,0" ColumnSpacing="16">
             <Grid.ColumnDefinitions><ColumnDefinition Width="140" /><ColumnDefinition Width="*" /><ColumnDefinition Width="140" /></Grid.ColumnDefinitions>
             <Button Click="ClosePlayer_Click" Style="{StaticResource PlayerIcon}" Width="140" ToolTipService.ToolTip="Закрыть плеер · Esc">
@@ -370,7 +381,13 @@
                 </Button>
                 <Button x:Name="EpisodesButton" Click="EpisodesMenu_Click" Style="{StaticResource PlayerIcon}" ToolTipService.ToolTip="Список эпизодов" AutomationProperties.Name="Список эпизодов"><FontIcon Glyph="&#xE8A4;" FontSize="18" /></Button>
                 <Button Click="Fullscreen_Click" Style="{StaticResource PlayerIcon}" ToolTipService.ToolTip="Во весь экран · F" AutomationProperties.Name="Полный экран"><FontIcon x:Name="FullscreenIcon" Glyph="&#xE740;" FontSize="18" /></Button>
-                <Button Style="{StaticResource PlayerIcon}" ToolTipService.ToolTip="Ещё" AutomationProperties.Name="Дополнительно"><FontIcon Glyph="&#xE712;" FontSize="16" /><Button.Flyout><Flyout x:Name="PlayerMoreFlyout" Opening="PlayerFlyout_Opening" Closed="PlayerFlyout_Closed"><StackPanel Spacing="8" RequestedTheme="Dark"><Button Content="Повторить загрузку" Click="RetryPlayback_Click" /><Button Content="Веб-плеер Kodik" Click="WebPlayer_Click" /><Button Content="Отметить просмотренной" Click="MarkWatched_Click" /></StackPanel></Flyout></Button.Flyout></Button>
+                <Button Style="{StaticResource PlayerIcon}" ToolTipService.ToolTip="Ещё" AutomationProperties.Name="Дополнительно"><FontIcon Glyph="&#xE712;" FontSize="16" /><Button.Flyout><Flyout x:Name="PlayerMoreFlyout" Opening="PlayerFlyout_Opening" Closed="PlayerFlyout_Closed"><StackPanel Spacing="8" RequestedTheme="Dark"><Button Content="Повторить загрузку" Click="RetryPlayback_Click" /><Button Content="Другие переводы" Click="OtherTranslations_Click" />
+                  <Button Content="Компактное окно" Click="Compact_Click" />
+                  <Button Content="Копировать ссылку" Click="ShareEpisode_Click" />
+                  <Button Content="Копировать с позицией" Tag="time" Click="ShareEpisode_Click" />
+                  <Button x:Name="SaveEpisodeButton" Content="Сохранить MP4" Visibility="Collapsed" Click="SaveEpisode_Click" />
+                  <Button x:Name="OpenSavedButton" Content="Открыть последнее скачанное видео" Visibility="Collapsed" Click="OpenSaved_Click" />
+                  <Button x:Name="WebPlayerButton" Content="Веб-плеер Kodik" Click="WebPlayer_Click" /><Button Content="Отметить просмотренной" Click="MarkWatched_Click" /></StackPanel></Flyout></Button.Flyout></Button>
               </StackPanel>
             </Grid>
           </StackPanel>

@@ -16,7 +16,66 @@ public sealed partial class MainWindow
     private int? _statusUser;
     private long _statusRevision;
     private bool _pageFailed;
-    private bool HasFilters => _section is "catalog" or "library" or "search" or "releases";
+    private bool HasFilters => !DirectorySearch && _section is "catalog" or "library" or "search" or "releases";
+    private DispatcherTimer? _calendarTimer;
+    private string _calendarQuery = "", _calendarStatus = "";
+
+    private static string CalendarNote(DateTimeOffset date)
+    {
+        var left = date - DateTimeOffset.Now;
+        var suffix = left <= TimeSpan.Zero ? "вышло" : left.TotalDays >= 1 ? $"через {left.Days} д. {left.Hours} ч."
+            : $"через {(int)left.TotalHours} ч. {left.Minutes} мин.";
+        return $"{date.ToLocalTime():HH:mm} · {suffix}";
+    }
+
+    private List<AnimeCard> ShowSchedule(List<CalendarEntry> entries)
+    {
+        var input = new TextBox { PlaceholderText = "Поиск по расписанию", Width = 220, Text = _calendarQuery };
+        var status = new ComboBox { IsEnabled = _services.Auth.IsSignedIn };
+        if (!status.IsEnabled) _calendarStatus = "";
+        foreach (var key in new[] { "", "any", "watching", "planned", "completed", "on_hold", "dropped", "rewatching" })
+            status.Items.Add(new ComboBoxItem { Tag = key, Content = key switch
+            {
+                "" => "Все тайтлы", "any" => "Из моих списков", _ => StatusLabel(key)
+            } });
+        status.SelectedItem = status.Items.Cast<ComboBoxItem>().First(x => Equals(x.Tag, _calendarStatus));
+        FeatureToolbar.Children.Add(input);
+        FeatureToolbar.Children.Add(status);
+        List<AnimeCard> Render()
+        {
+            _calendarDays.Clear();
+            ExtraHomeSections.Children.Clear();
+            return RenderCalendar(entries.Where(x =>
+                (x.Anime.Name.Contains(_calendarQuery, StringComparison.OrdinalIgnoreCase) ||
+                 x.Anime.Russian?.Contains(_calendarQuery, StringComparison.OrdinalIgnoreCase) == true)
+                && (_calendarStatus == "" || _listStatuses.TryGetValue(x.Anime.Id, out var value)
+                    && (_calendarStatus == "any" || value == _calendarStatus))).ToList());
+        }
+        void Apply()
+        {
+            _calendarQuery = input.Text.Trim();
+            _calendarStatus = SelectedTag(status) ?? "";
+            _cards.Clear();
+            foreach (var card in Render()) _cards.Add(card);
+            StatusText.Text = $"В расписании · {_cards.Count}";
+            if (_cards.Count == 0) ShowEmpty("Ничего не найдено", "Попробуйте изменить фильтры.");
+            else EmptyState.Visibility = Visibility.Collapsed;
+        }
+        input.TextChanged += (_, _) => Apply();
+        status.SelectionChanged += (_, _) => Apply();
+        var dates = entries.Where(x => x.NextEpisodeAt.HasValue).DistinctBy(x => x.Anime.Id)
+            .ToDictionary(x => x.Anime.Id, x => x.NextEpisodeAt!.Value);
+        void Tick(object? sender, object args)
+        {
+            foreach (var day in _calendarDays)
+                for (int i = 0; i < day.Count; i++)
+                    day[i] = day[i] with { Note = CalendarNote(dates[day[i].Anime.Id]) };
+        }
+        _calendarTimer = new() { Interval = TimeSpan.FromMinutes(1) };
+        _calendarTimer.Tick += Tick;
+        _calendarTimer.Start();
+        return Render();
+    }
     private bool IsOngoings => _section is "calendar" or "releases";
     private bool HasViewOptions => _section is "catalog" or "library" or "search";
     private string CurrentView => _section == "search" ? _services.Settings.SearchView : _services.Settings.CatalogView;
@@ -30,6 +89,7 @@ public sealed partial class MainWindow
             if (AppWindow.IsVisible) SearchBox.Focus(FocusState.Keyboard);
             return;
         }
+        ClearTemporaryCatalog();
         _section = tag;
         _query = tag == "search" ? SearchBox.Text.Trim() : null;
         if (IsOngoings && _services.Settings.ShowReleases != (tag == "releases"))
@@ -114,6 +174,7 @@ public sealed partial class MainWindow
         do
         {
             var query = filters.BrowseQuery(section, page);
+            if (!_services.Auth.IsSignedIn) query.Remove("mylist");
             var items = await _services.Cache.GetAsync(_services.CacheKey("catalog:" + ShikimoriClient.Query(query)),
                 async () => await _services.Shikimori.EnrichPostersAsync(await _services.Shikimori.CatalogAsync(query, ct), ct),
                 TimeSpan.FromMinutes(10), refresh);

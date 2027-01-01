@@ -87,13 +87,16 @@ public sealed partial class MainWindow
         var hide = playing && !buffering && !_usingWeb && _playerFlyouts == 0 && !SeekTimeline.IsDragging && !_adjustingVolume && DateTimeOffset.UtcNow - _lastPointer > TimeSpan.FromSeconds(3);
         if (PlayerChrome.IsHitTestVisible == hide) { PlayerChrome.Opacity = hide ? 0 : 1; PlayerChrome.IsHitTestVisible = !hide; }
         SyncPlayerPin(playing);
-        if (!_usingWeb && duration > 0 && position / duration >= 0.7 && next is not null) _prefetch?.Prepare(next.Link);
+        SaveEpisodeButton.Visibility = _download != null || _nativeChoice != null && QualityPicker.SelectedItem is VideoStream selected &&
+            Anime365VideoClient.CanSave(selected.Uri) ? Visibility.Visible : Visibility.Collapsed;
+        if (_nativeChoice is null && !_usingWeb && duration > 0 && position / duration >= 0.7 && next is not null) _prefetch?.Prepare(next.Link);
     }
     private void RevealPlayerChrome() { _lastPointer = DateTimeOffset.UtcNow; if (PlayerChrome is not null) { PlayerChrome.Opacity = 1; PlayerChrome.IsHitTestVisible = true; } }
     private void Player_PointerMoved(object sender, PointerRoutedEventArgs e) => RevealPlayerChrome();
     private void Player_SizeChanged(object sender, SizeChangedEventArgs e)
     {
         if (PlayerChoices is null) return;
+        SubtitleChoicesScroll.MaxHeight = Math.Clamp(e.NewSize.Height - 310, 100, 380);
         var narrow = e.NewSize.Width < 1100;
         Grid.SetRow(PlayerChoices, narrow ? 1 : 0); Grid.SetColumn(PlayerChoices, narrow ? 0 : 2);
         Grid.SetColumnSpan(PlayerChoices, narrow ? 3 : 1); PlayerChoices.HorizontalAlignment = HorizontalAlignment.Right;
@@ -110,10 +113,11 @@ public sealed partial class MainWindow
     private void SeekPlayer(double position)
     {
         if (_mediaPlayer is null || !CanUseTimeline) return;
-        _mediaPlayer.PlaybackSession.Position = TimeSpan.FromSeconds(PlayerTimeline.Clamp(position, _mediaPlayer.PlaybackSession.NaturalDuration.TotalSeconds));
+        _seekTarget = PlayerTimeline.Clamp(position, _mediaPlayer.PlaybackSession.NaturalDuration.TotalSeconds);
+        _mediaPlayer.PlaybackSession.Position = TimeSpan.FromSeconds(_seekTarget.Value);
         RevealPlayerChrome();
     }
-    private void SeekDelta(double seconds) { if (_mediaPlayer is not null) SeekPlayer(_mediaPlayer.PlaybackSession.Position.TotalSeconds + seconds); }
+    private void SeekDelta(double seconds) { if (_mediaPlayer is not null) SeekPlayer(PlaybackPosition() + seconds); }
     private void Rewind_Click(object sender, RoutedEventArgs e) => SeekDelta(-10);
     private void FastForward_Click(object sender, RoutedEventArgs e) => SeekDelta(10);
     private void Skip80_Click(object sender, RoutedEventArgs e) => SeekDelta(80);
@@ -157,6 +161,8 @@ public sealed partial class MainWindow
             row.Children.Add(new TextBlock { Text = title(option), FontSize = 12, FontWeight = active ? Microsoft.UI.Text.FontWeights.SemiBold : Microsoft.UI.Text.FontWeights.Medium, TextTrimming = TextTrimming.CharacterEllipsis, Foreground = new SolidColorBrush(Colors.White) });
             if (active) { var check = new FontIcon { Glyph = "\uE73E", FontSize = 12, Foreground = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 255, 77, 94)) }; Grid.SetColumn(check, 1); row.Children.Add(check); }
             var item = new ListViewItem { Content = row, Tag = option, Padding = new(0), HorizontalContentAlignment = HorizontalAlignment.Stretch };
+            if (option is KodikEpisode episode && _playingAnime is { } anime)
+                item.ContextFlyout = EpisodeActions(anime, episode.Season, episode.Number, PlayerView.XamlRoot, _playCts?.Token ?? _lifetime.Token);
             AutomationProperties.SetName(item, title(option)); list.Items.Add(item); if (active) current = item;
         }
         var body = new StackPanel { Width = episodes ? 280 : 260, Spacing = 8, RequestedTheme = ElementTheme.Dark };
@@ -188,7 +194,7 @@ public sealed partial class MainWindow
         await RunAsync(async () =>
         {
             if (_playingAnime is null || EpisodePicker.SelectedItem is not KodikEpisode selected) return;
-            _services.Resolver.Invalidate(selected.Link);
+            if (_nativeChoice is null) _services.Resolver.Invalidate(selected.Link);
             if (_playingEpisode is { } ep) _resume = new(_playingAnime, ep.Number, CanUseTimeline ? _mediaPlayer!.PlaybackSession.Position.TotalSeconds : _pendingPosition, 0, DateTimeOffset.UtcNow, _playingTranslationId, ep.Season);
             await PlaySelectedAsync();
         });

@@ -8,6 +8,7 @@ public sealed record KodikEpisode(int Season, int Number, Uri Link)
 }
 public sealed record KodikTranslation(int Id, string Title, List<KodikEpisode> Episodes)
 {
+    public string Kind { get; init; } = "озвучка";
     public override string ToString() => Title;
 }
 
@@ -62,7 +63,8 @@ public sealed class KodikClient(HttpClient http, AppSettings settings, ISecretSt
             else if (item.TryGetProperty("link", out var link)) Add(episodes, 1, "1", link);
             if (episodes.Count > 0)
                 translations.Add(new(id.GetInt32(), translation.TryGetProperty("title", out var title) ? title.GetString() ?? "Перевод" : "Перевод",
-                    episodes.DistinctBy(x => (x.Season, x.Number)).OrderBy(x => x.Season).ThenBy(x => x.Number).ToList()));
+                    episodes.DistinctBy(x => (x.Season, x.Number)).OrderBy(x => x.Season).ThenBy(x => x.Number).ToList())
+                { Kind = translation.TryGetProperty("type", out var type) && type.GetString() == "subtitles" ? "субтитры" : "озвучка" });
         }
         return translations;
     }

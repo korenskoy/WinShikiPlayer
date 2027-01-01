@@ -149,6 +149,7 @@ public sealed partial class MainWindow : Window
     private void OnClosed(object sender, WindowEventArgs args)
     {
         _loadCts?.Cancel(); _loginCts?.Cancel(); _playCts?.Cancel();
+        _calendarTimer?.Stop();
         _lifetime.Cancel();
         _systemAppearance.ColorValuesChanged -= SystemAppearance_Changed;
         _filterChange?.Cancel(); _chromeTimer?.Stop();
@@ -196,14 +197,17 @@ public sealed partial class MainWindow : Window
         _loading = true;
         if (!more)
         {
+            _firstDirectoryAction = null;
             _browseEntry = null;
             _refreshDetailRate = null;
             _libraryEntries = null;
+            _calendarTimer?.Stop();
+            _calendarTimer = null;
             _calendarDays.Clear();
             _browseItems.Clear();
             _pageFailed = false;
             ConfigureSectionHeader();
-            await RecordNavigationAsync(new(_section, Search: _query));
+            await RecordNavigationAsync(new(_section, Search: _query, Entity: DirectorySearch ? SelectedTag(SearchType) : null));
             ct.ThrowIfCancellationRequested();
             _page = 1; _cards.Clear(); _topics.Clear();
             _detail = null;
@@ -220,7 +224,7 @@ public sealed partial class MainWindow : Window
         SortOrder.Visibility = HasFilters && _section != "search" ? Visibility.Visible : Visibility.Collapsed;
         LibraryStatus.Visibility = Visibility.Collapsed;
         TopicsList.Visibility = _section == "social" ? Visibility.Visible : Visibility.Collapsed;
-        FeatureToolbar.Visibility = _section == "social" ? Visibility.Visible : Visibility.Collapsed;
+        FeatureToolbar.Visibility = _section is "social" or "calendar" ? Visibility.Visible : Visibility.Collapsed;
         if (!more) UpdateCatalogView();
         LoadMore.Visibility = Visibility.Collapsed;
         LoadMore.Content = "Загрузить ещё";
@@ -245,6 +249,14 @@ public sealed partial class MainWindow : Window
         };
         try
         {
+            if (DirectorySearch)
+            {
+                PageSubtitle.Text = "Введите имя или название. Манга и ранобэ открываются на Shikimori.";
+                PageSubtitle.Visibility = Visibility.Visible;
+                await SearchDirectoryAsync(ct);
+                _browseEntry = _navigation.Current;
+                return;
+            }
             await EnsureFiltersAsync(ct);
             ct.ThrowIfCancellationRequested();
             var statusesReady = true;
@@ -305,12 +317,22 @@ public sealed partial class MainWindow : Window
                     if (!_services.Auth.IsSignedIn)
                     { ShowEmpty("Ваша коллекция — здесь", "Войдите в Shikimori, чтобы видеть списки, оценки и прогресс.", true); break; }
                     var user = await CurrentUserAsync(ct);
+                    var snapshotVersion = _progressVersion;
+                    var rateRevision = _rateRevision;
+                    List<LibraryEntry>? freshLibrary = null;
                     var allLibrary = await _services.Cache.GetAsync(_services.CacheKey("library:" + user.Id),
-                        () => _services.Shikimori.CompleteLibraryAsync(user.Id, ct), TimeSpan.FromMinutes(15), refresh);
+                        async () => freshLibrary = await _services.Shikimori.CompleteLibraryAsync(user.Id, ct), TimeSpan.FromMinutes(15), refresh);
                     ct.ThrowIfCancellationRequested();
+                    if (_services.User?.Id != user.Id) throw new OperationCanceledException();
+                    var isFresh = ReferenceEquals(allLibrary, freshLibrary);
+                    allLibrary = [.. allLibrary];
+                    MergeConfirmedRates(allLibrary, user.Id, rateRevision);
                     _libraryEntries = allLibrary;
+                    await LoadPinsAsync(user.Id, ct, isFresh ? snapshotVersion : null);
+                    ct.ThrowIfCancellationRequested();
+                    MergeConfirmedRates(allLibrary, user.Id, rateRevision);
                     SetListStatuses(user.Id, allLibrary.Select(x => (x.Anime.Id, x.Status)));
-                    var filteredLibrary = (_filters with { Search = _query }).FilterLibrary(allLibrary, SelectedTag(LibraryStatus));
+                    var filteredLibrary = PinnedFirst((_filters with { Search = _query }).FilterLibrary(allLibrary, SelectedTag(LibraryStatus)));
                     _libraryCount = filteredLibrary.Count;
                     BuildLibraryTabs(allLibrary);
                     var loadedIds = _cards.Select(x => x.Anime.Id).ToHashSet();
@@ -330,7 +352,7 @@ public sealed partial class MainWindow : Window
                         return upcoming.Select(x => posters.TryGetValue(x.Anime.Id, out var match) ? x with { Anime = x.Anime with { Image = match.Image } } : x).ToList();
                     }, TimeSpan.FromMinutes(15), refresh);
                     ct.ThrowIfCancellationRequested();
-                    incoming = RenderCalendar(calendar);
+                    incoming = ShowSchedule(calendar);
                     break;
                 case "history":
                     var entries = await _services.History.LoadAsync();
@@ -351,7 +373,7 @@ public sealed partial class MainWindow : Window
                         TopicsList.Visibility = Visibility.Collapsed; AnimeGrid.Visibility = Visibility.Visible;
                         break;
                     }
-                    var topics = await _services.Shikimori.ForumTopicsAsync(_socialTab == "reviews" ? "critiques" : "animanga", page, ct);
+                    var topics = await _services.Shikimori.ForumTopicsAsync(_socialTab switch { "reviews" => "critiques", "news" or "articles" => _socialTab, _ => "animanga" }, page, ct);
                     ct.ThrowIfCancellationRequested();
                     foreach (var topic in topics) if (!_topics.Any(x => x.Id == topic.Id)) _topics.Add(topic);
                     hasMore = topics.Count == 20;
@@ -455,7 +477,8 @@ public sealed partial class MainWindow : Window
         await RunAsync(async () =>
         {
             var section = _section;
-            await _services.Store.WriteAsync("filters-" + section, DefaultFilters(section));
+            if (_temporaryCatalog is not null && section == "catalog") ClearTemporaryCatalog();
+            else if (!_genreMigrationPending) await _services.Store.WriteAsync("filters-" + section, DefaultFilters(section));
             if (_section != section) return;
             _filtersScope = null;
             if (section != "search") _query = null;
@@ -464,7 +487,7 @@ public sealed partial class MainWindow : Window
     }
     private async void Anime_Click(object sender, ItemClickEventArgs args)
     {
-        if (args.ClickedItem is AnimeCard card) await RunAsync(() => OpenCardAsync(card));
+        if (args.ClickedItem is AnimeCard card) await RunAsync(() => ReferenceEquals(sender, ContinueGrid) ? ContinueAsync(card) : OpenCardAsync(card));
     }
     private async void Hero_Click(object sender, RoutedEventArgs e) { if (_featured is not null) await RunAsync(() => ShowDetailAsync(_featured)); }
     private async void Topic_Click(object sender, ItemClickEventArgs args)

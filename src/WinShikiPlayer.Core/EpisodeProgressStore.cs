@@ -2,7 +2,7 @@ namespace WinShikiPlayer.Core;
 
 public sealed record EpisodeProgress(int AnimeId, int Season, int Episode, double Position, double Duration, DateTimeOffset UpdatedAt)
 {
-    public bool Completed => Duration > 0 && Position / Duration >= 0.9;
+    public bool Completed => Duration > 0 && Position / Duration >= VideoSelection.WatchedThreshold;
     public static EpisodeProgress From(WatchEntry entry) => new(entry.Anime.Id, entry.Season, entry.Episode, entry.PositionSeconds, entry.DurationSeconds, entry.UpdatedAt);
     public string Key => $"{AnimeId}:{Season}:{Episode}";
 }
@@ -23,6 +23,12 @@ public sealed class EpisodeProgressStore(LocalStore store)
             await store.WriteAsync("playback-progress", entries.Values.OrderByDescending(x => x.UpdatedAt).Take(1000).ToDictionary(x => x.Key));
         }
         finally { _gate.Release(); }
+    }
+    public async Task<Dictionary<int, HashSet<int>>> CompletedEpisodesAsync()
+    {
+        var entries = await store.ReadAsync<Dictionary<string, EpisodeProgress>>("playback-progress") ?? [];
+        return entries.Values.Where(x => x.Completed && x.Episode > 0)
+            .GroupBy(x => x.AnimeId).ToDictionary(g => g.Key, g => g.Select(x => x.Episode).ToHashSet());
     }
     public async Task<EpisodeProgress?> FindAsync(int animeId, int season, int episode)
     {
