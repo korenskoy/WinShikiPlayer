@@ -36,6 +36,16 @@ Windows-версия [MyShikiPlayer для macOS](https://github.com/korenskoy/m
 
 Для установки достаточно одного EXE. При обновлении настройки, история и авторизация сохраняются.
 
+## Сборка из исходников
+
+Для разработки под Windows x64 нужны .NET 11 SDK и PowerShell 7. Скрипт `build.ps1` в корне репозитория собирает приложение в режиме Debug. С параметром `-Run` он сразу запускает его.
+
+```powershell
+pwsh -NoProfile -File .\build.ps1 -Run
+```
+
+Для проверки Core выполните `dotnet run --project tests/WinShikiPlayer.Core.Tests -c Release`. [Сборка установщика](docs/BUILD_INSTALLER.md) описана отдельно.
+
 ## Развитие проекта
 
 Перенос ещё продолжается: часть экранов и сценариев пока отличается от macOS-версии.

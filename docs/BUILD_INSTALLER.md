@@ -4,7 +4,7 @@
 
 ## Команда
 
-Нужны PowerShell 7, .NET SDK и зависимости WinUI-проекта. Инструменты Windows SDK выбираются из версии `Microsoft.Windows.SDK.BuildTools`, указанной в csproj.
+Для сборки нужны PowerShell 7 и .NET 11 SDK (x64). При первой сборке `dotnet` загружает зависимости WinUI из NuGet. Версия инструментов Windows SDK задана в `WinShikiPlayer.csproj` через пакет `Microsoft.Windows.SDK.BuildTools`.
 
 ```powershell
 .\Build-Installer.ps1
